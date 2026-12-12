@@ -4,6 +4,8 @@ import { newCapsuleGatekeeper } from "./features/chat/composer/useComposerResour
 import { ChatNotificationsMenu } from "./features/notifications/ChatNotificationsMenu";
 import { unreadCountOf, useUnreadState } from "./features/notifications/UnreadStateBridge";
 import { UnreadBadge } from "./features/notifications/UnreadBadge";
+import { JobChatBar } from "./features/jobs/JobChatBar";
+import { JobLauncher } from "./features/jobs/JobLauncher";
 import { ReadTimeline } from "./features/notifications/ReadTimeline";
 import { TimelineReadItem } from "./features/notifications/TimelineReadItem";
 import { timelineReadRanges } from "./features/notifications/timelineReadRanges";
@@ -6024,6 +6026,14 @@ function ChatInterface({
           extra p-4 (which would shrink the input vs. the in-chat composer). */}
       <div className="flex-shrink-0 border-t border-kumo-line">
         <div className={useConstrainedChatWidth ? "mx-auto w-full max-w-[920px]" : ""}>
+          <div className="flex justify-end px-4 pt-2">
+            <JobLauncher
+              overseer={overseer}
+              modelId={selectedModel}
+              mode={startMode}
+              onStarted={chatId => onNavigateToChatRef.current(chatId)}
+            />
+          </div>
           {/* Attachments and pending resource operations belong to this workspace's composer. */}
           <ChatComposer
             key={workspaceId}
@@ -7136,6 +7146,14 @@ function ChatInterface({
               {/* ── Bottom: input, update state, and cost ──────────────── */}
               <div className={`flex-shrink-0 bg-kumo-base ${sidebarMode ? "" : "border-t border-kumo-line"}`}>
                 <div className={useConstrainedChatWidth ? "mx-auto w-full max-w-[920px]" : ""}>
+                  <JobChatBar
+                    key={selectedChatId}
+                    overseer={overseer}
+                    chatId={selectedChatId}
+                    modelId={selectedModel}
+                    mode={startMode}
+                    onNavigateToChat={chatId => onNavigateToChatRef.current(chatId)}
+                  />
                   {/* Remount all transient composer state when the conversation changes. */}
                   <ChatComposer
                     key={`${workspaceId}:${selectedChatId}`}

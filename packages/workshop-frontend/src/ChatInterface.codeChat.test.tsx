@@ -47,6 +47,7 @@ const setup = () => {
   Object.assign(server.overseer, {
     listChats: async () => CHATS,
     listModels: async () => [],
+    getChatJob: async () => null,
     getChatHistory: async (chatId: number) => {
       historyLoads.push(chatId);
       return {messages: []};

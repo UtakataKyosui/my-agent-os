@@ -59,6 +59,7 @@ const setup = async () => {
   Object.assign(server.overseer, {
     listChats: async () => [chat],
     listModels: async () => [],
+    getChatJob: async () => null,
     getChatHistory: async () => ({messages: [request(0, "language"), request(1, "decision")]}),
     onRpcBroken: () => {},
     viewChat: () => ({[Symbol.dispose]: () => {}}),

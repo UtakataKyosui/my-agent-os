@@ -102,6 +102,7 @@ function withChatApi(
     getChatHistory: async () => ({ messages: [] }),
     listChats: async () => chats,
     listModels: async () => [],
+    getChatJob: async () => null,
     // Read by the pending-changes tray, for its connections' vendors and its rule labels.
     listPreApprovableActions: async () => [],
     listAutoApprovedActionKinds: async () => [],

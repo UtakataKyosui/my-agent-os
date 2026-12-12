@@ -117,6 +117,7 @@ async function openChat(
     getChatHistory,
     listChats: async () => [metadata(0)],
     listModels: async () => [],
+    getChatJob: async () => null,
     onRpcBroken: () => {},
     subscribeToChat: (next: AiChatSubscriber) => {
       subscriber = next

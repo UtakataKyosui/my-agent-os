@@ -64,6 +64,7 @@ async function renderList(chats: AiChatMetadata[], extraOverseer: Record<string,
   Object.assign(server.overseer, {
     listChats: async () => chats,
     listModels: async () => [],
+    getChatJob: async () => null,
     onRpcBroken: () => {},
     subscribeToChat: () => ({[Symbol.dispose]: () => {}}),
     getChatHistory: async () => ({messages: []}),
