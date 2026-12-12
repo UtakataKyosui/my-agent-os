@@ -13,7 +13,7 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { collectAssets, collectModules, stableStringify } from "./hash-lib.ts";
 import {
-  findDeployablePackages, generateManifest, readDeployInputs, readWranglerConfig,
+  generateManifest, readDeployablePackages, readDeployInputs, releaseShortName,
 } from "./manifest-lib.ts";
 
 const RELEASE = dirname(fileURLToPath(import.meta.url));
@@ -25,8 +25,8 @@ const GOLDEN_PATH = join(TESTDATA, "golden-manifest.json");
 const PLACEHOLDER_RE =
     /^\$(ACCOUNT_ID|PUBLIC_BASE_URL|KV_[A-Z0-9_]+_ID|R2_[A-Z0-9_]+_NAME|WORKER_NAME\([a-z0-9-]+\)|SECRET\([A-Z0-9_]+\))/;
 
-function buildTestManifest() {
-  const workers = findDeployablePackages(join(ROOT, "packages")).map((pkg) => {
+function readTestWorkerBuilds() {
+  return readDeployablePackages(join(ROOT, "packages")).map((pkg) => {
     const bundleDir = join(TESTDATA, "fixture-bundles", pkg.name);
     assert.ok(existsSync(bundleDir),
         `missing fixture bundle for new deployable package: add scripts/release/testdata/` +
@@ -34,13 +34,15 @@ function buildTestManifest() {
     const { mainModule, modules } = collectModules(bundleDir);
     return {
       pkgName: pkg.name,
-      config: readWranglerConfig(pkg.dir),
+      config: pkg.config,
       mainModule,
       modules,
       deployInputs: readDeployInputs(pkg.dir),
     };
   });
+}
 
+function buildTestManifest(workers = readTestWorkerBuilds()) {
   return generateManifest({
     releaseId: "r000000-fixture",
     commit: "0000000000000000000000000000000000000000",
@@ -103,6 +105,9 @@ test("worker entries carry the deploy contract", () => {
   assert.deepEqual(
       backend.bindings.find((b) => b.name === "BLUEPRINT_CONTENT"),
       { type: "r2_bucket", name: "BLUEPRINT_CONTENT", bucket_name: "$R2_BLUEPRINT_CONTENT_NAME" });
+  assert.deepEqual(
+      backend.bindings.find((b) => b.name === "FEEDBACK_IMAGES"),
+      { type: "r2_bucket", name: "FEEDBACK_IMAGES", bucket_name: "$R2_FEEDBACK_IMAGES_NAME" });
   assert.deepEqual(
       backend.bindings.find((b) => b.name === "LOADER"),
       { type: "worker_loader", name: "LOADER" });
@@ -169,12 +174,24 @@ test("worker entries carry the deploy contract", () => {
   assert.deepEqual(workers["gatekeeper-scheduler"].inputs, []);
   assert.equal(google.preinstall, undefined);
   assert.equal(google.singleton, undefined);
+  // Web Search is ambient and preinstalled too, and calls Workers AI through its own binding.
+  const websearch = workers["gatekeeper-websearch"];
+  assert.equal(websearch.preinstall, true);
+  assert.equal(websearch.singleton, true);
+  assert.deepEqual(websearch.inputs, []);
+  assert.deepEqual(websearch.bindings, [{ type: "ai", name: "AI" }]);
   for (const [name, entry] of Object.entries(workers)) {
     if (entry.preinstall) {
       assert.ok(entry.installable, `${name}: preinstall requires installable`);
       assert.deepEqual(entry.inputs, [], `${name}: preinstall requires no inputs`);
     }
   }
+
+  // The MCP connectors are install-once for SINGLETON's second reason: they take no inputs, so a
+  // second install could not differ from the first — it would only mint a second vendor id.
+  assert.equal(workers["gatekeeper-mcp"].singleton, true);
+  assert.equal(workers["gatekeeper-mcp-portal"].singleton, true);
+  assert.equal(workers["gatekeeper-homeassistant"].singleton, true);
 
   // Module blobs are content-addressed.
   for (const [name, entry] of Object.entries(workers)) {
@@ -186,9 +203,167 @@ test("worker entries carry the deploy contract", () => {
   }
 });
 
+// An internal worker is part of the core: nothing installs it, routes to it or asks the user for
+// anything on its behalf, so its entry carries none of what a gatekeeper's does. `preinstall` in
+// particular stays absent, because it means a gatekeeper install (a slug, a GATEKEEPER_<SLUG>
+// binding, a route), which is exactly what an internal worker must not get.
+test("an internal worker ships with the core and is reached only by a service binding", () => {
+  const { workers } = buildTestManifest();
+  const renderer = workers["pdf-renderer"];
+  assert.equal(renderer.kind, "internal");
+  assert.equal(renderer.installable, false);
+  for (const key of ["shortName", "preinstall", "singleton", "inputs",
+    "gatekeeperBindingExpansion", "assetsConfig"] as const) {
+    assert.equal(renderer[key], undefined, `pdf-renderer: unexpected ${key}`);
+  }
+  assert.deepEqual(renderer.bindings, []);
+  assert.deepEqual(renderer.vars, {});
+  assert.deepEqual(renderer.migrations, []);
+
+  // Its WebAssembly travels as a module of its own, typed for the script-upload API.
+  assert.equal(renderer.mainModule, "worker.js");
+  assert.deepEqual(renderer.modules.map((m) => [m.name, m.type]),
+      [["abc123-pdfium.wasm", "wasm"], ["worker.js", "esm"]]);
+
+  // The gatekeeper that uses it names it by templated worker name and RPC entrypoint.
+  assert.deepEqual(
+      workers["gatekeeper-google"].bindings.find((b) => b.name === "PDF_RENDERER"),
+      { type: "service", name: "PDF_RENDERER", service: "$WORKER_NAME(pdf-renderer)",
+        entrypoint: "PdfRenderer" });
+});
+
+// A Worker's limits are the platform's unless its config says otherwise, and the deploy service
+// uploads what the entry carries: a limit dropped here would leave customer instances on the
+// default with nothing to say so.
+test("a worker's limits travel verbatim, and only where its config sets them", () => {
+  const { workers } = buildTestManifest();
+  assert.deepEqual(workers["pdf-renderer"].limits, { cpu_ms: 300_000 });
+  assert.equal("limits" in workers["workshop-backend"], false);
+
+  const renderer = readTestWorkerBuilds().find((w) => w.pkgName === "pdf-renderer");
+  assert.ok(renderer);
+  const limits = { cpu_ms: 60_000, subrequests: 20_000 };
+  const entry = buildTestManifest([{ ...renderer, config: { ...renderer.config, limits } }]);
+  assert.deepEqual(entry.workers["pdf-renderer"].limits, limits);
+});
+
+// A service binding's target is deployed from the same manifest, so a name no entry answers to
+// would leave the deploy service with a worker name it cannot resolve.
+test("every service binding names a worker of the release", () => {
+  const { workers } = buildTestManifest();
+  for (const [name, entry] of Object.entries(workers)) {
+    for (const binding of entry.bindings) {
+      if (binding.type !== "service") continue;
+      const target = /^\$WORKER_NAME\(([a-z0-9-]+)\)$/.exec(String(binding.service))?.[1];
+      assert.ok(target !== undefined && workers[target] !== undefined,
+          `${name}: ${binding.name} binds ${String(binding.service)}, which is not in the release`);
+    }
+  }
+});
+
+// Internal workers are a list of names. A package that merely resembles one stays unclassified,
+// which fails the release build until someone decides what it is.
+test("a worker is internal by name, never by resemblance", () => {
+  const renderer = readTestWorkerBuilds().find((w) => w.pkgName === "pdf-renderer");
+  assert.ok(renderer, "expected pdf-renderer among the deployable packages");
+  for (const pkgName of ["pdf-renderer-two", "pdf-thumbnailer", "internal-pdf-renderer"]) {
+    assert.throws(() => buildTestManifest([{ ...renderer, pkgName }]),
+        new RegExp(`cannot classify deployable package: ${pkgName}`));
+  }
+});
+
+// The deploy wizard sends a gatekeeper's manifest shortName as the install slug verbatim, and
+// the slug becomes a GATEKEEPER_<SLUG> binding name, so the deploy service rejects anything
+// outside this charset (packages/deploy/src/naming.ts). A shortName that fails here reaches
+// customers as a redacted 500 on install with no workflow logs — fail the release build instead.
+//
+// releaseShortName() now throws on the same rule, so a bad package name fails inside
+// generateManifest before it reaches these assertions. Deliberately restated rather than
+// imported: this copy is the independent oracle that catches the constants there drifting from
+// the deploy service's, which is the failure the generator's own check cannot see.
+const SLUG_RE = /^[a-z][a-z0-9]*$/;
+const MAX_SLUG_LEN = 20;
+
+test("every gatekeeper shortName is a legal deploy slug", () => {
+  const { workers } = buildTestManifest();
+  for (const [name, entry] of Object.entries(workers)) {
+    if (entry.kind !== "gatekeeper") continue;
+    assert.match(entry.shortName ?? "", SLUG_RE,
+        `${name}: shortName ${entry.shortName} is not a legal install slug; it must be ` +
+        `lowercase letters and digits starting with a letter (it becomes GATEKEEPER_<SLUG>)`);
+    assert.ok((entry.shortName ?? "").length <= MAX_SLUG_LEN,
+        `${name}: shortName ${entry.shortName} exceeds ${MAX_SLUG_LEN} chars`);
+    assert.equal(entry.vars.BASE_URL, `$PUBLIC_BASE_URL/gatekeeper/${entry.shortName}`,
+        `${name}: BASE_URL path must match shortName`);
+  }
+});
+
+// SINGLETON's second reason, as an invariant rather than a list: an installable gatekeeper that
+// collects nothing from the wizard is configured identically on every install, so a second one
+// adds no capability while splitting the vendor id its connections are recorded under
+// (GATEKEEPER_<SLUG> -> `mcp2`). A new zero-input gatekeeper that genuinely wants two installs is
+// a deliberate decision — make it here and in SINGLETON, not by accident.
+test("installable gatekeepers that take no inputs are install-once", () => {
+  for (const [name, entry] of Object.entries(buildTestManifest().workers)) {
+    if (entry.kind !== "gatekeeper" || !entry.installable) continue;
+    if ((entry.inputs ?? []).length > 0) continue;
+    assert.equal(entry.singleton, true,
+        `${name}: takes no deploy inputs, so a second install would be identical to the first ` +
+        `except for its slug — add it to SINGLETON, or give it an input that distinguishes ` +
+        `installs`);
+  }
+});
+
+test("releaseShortName folds package names into the slug charset", () => {
+  assert.equal(releaseShortName("gatekeeper-mcp-portal"), "mcpportal");
+  // No-op for names that already conform.
+  assert.equal(releaseShortName("gatekeeper-google"), "google");
+});
+
+// The fold only removes characters, so a name can fold to a remnant the charset still rejects.
+// The deploy service would reject the install; the release build has to reject it first.
+test("releaseShortName rejects names that don't fold to a legal slug", () => {
+  for (const pkgName of [
+    "gatekeeper-",                        // nothing left
+    "gatekeeper---",                      // nothing left after the fold
+    "gatekeeper-1password",               // digit-leading
+    `gatekeeper-${"a".repeat(21)}`,       // over the 20-char cap
+  ]) {
+    assert.throws(() => releaseShortName(pkgName), /is not a legal install slug/,
+        `expected ${pkgName} to be rejected`);
+  }
+  // The cap itself is inclusive.
+  assert.equal(releaseShortName(`gatekeeper-${"a".repeat(20)}`), "a".repeat(20));
+});
+
+test("every gatekeeper shortName is unique", () => {
+  const owners = new Map<string, string>();
+  for (const [name, entry] of Object.entries(buildTestManifest().workers)) {
+    if (entry.shortName === undefined) continue;
+    const owner = owners.get(entry.shortName);
+    assert.equal(owner, undefined,
+        `${owner} and ${name} both emit shortName ${entry.shortName}`);
+    owners.set(entry.shortName, name);
+  }
+});
+
+// The fold is lossy — gatekeeper-foo-bar and gatekeeper-foobar both emit `foobar` — and two
+// gatekeepers with the same slug would contend for one GATEKEEPER_<SLUG> binding and one
+// /gatekeeper/<slug> route on every customer instance. Per-entry validity can't catch that.
+test("generateManifest rejects gatekeepers whose folded shortNames collide", () => {
+  const builds = readTestWorkerBuilds();
+  const google = builds.find((w) => w.pkgName === "gatekeeper-google");
+  assert.ok(google, "expected gatekeeper-google among the deployable packages");
+  // Folds to "google" too, so it collides with gatekeeper-google.
+  const collider = { ...google, pkgName: "gatekeeper-goo-gle" };
+
+  assert.throws(() => buildTestManifest([...builds, collider]),
+      /gatekeeper-google and gatekeeper-goo-gle both emit shortName "google"/);
+});
+
 test("per-package deploy-inputs.json files are well-formed when present", () => {
   const KINDS = new Set(["secret", "var", "workerName"]);
-  for (const pkg of findDeployablePackages(join(ROOT, "packages"))) {
+  for (const pkg of readDeployablePackages(join(ROOT, "packages"))) {
     const inputs = readDeployInputs(pkg.dir);
     if (inputs === undefined) continue;
     assert.ok(Array.isArray(inputs), `${pkg.name}/deploy-inputs.json must be an array`);
@@ -208,4 +383,15 @@ test("per-package deploy-inputs.json files are well-formed when present", () => 
       }
     }
   }
+});
+
+// The `gatekeeper-` prefix means "gatekeeper", not "deployable": discovery keys on wrangler.jsonc
+// alone, so a library may share it (`gatekeeper-kit` here, `gatekeeper-shared` internally). Pinned
+// because the failure is otherwise indirect and puzzling — a stray wrangler.jsonc would make the
+// kit a deployable, `workerKind` would type it a gatekeeper from its name, and the deploy wizard
+// would demand CLIENT_ID/CLIENT_SECRET for a library before letting anyone install it.
+test("a gatekeeper-prefixed library is not a deployable worker", () => {
+  const deployable = readDeployablePackages(join(ROOT, "packages")).map((pkg) => pkg.name);
+  assert.ok(!deployable.includes("gatekeeper-kit"),
+      "gatekeeper-kit is a library; adding a wrangler.jsonc would publish it as a connector");
 });

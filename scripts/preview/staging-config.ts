@@ -19,8 +19,10 @@
 //     namespace / R2 bucket per preview, and where service bindings get patched to point at
 //     sibling previews rather than the baselines.
 //
-// Gatekeeper OAuth app credentials (CLIENT_ID/CLIENT_SECRET) are deliberately absent: previews
-// exercise routing, auth and the agent, not third-party connector flows.
+// Gatekeeper OAuth app credentials (CLIENT_ID/CLIENT_SECRET) are absent from the generated configs
+// for the same reason the backend's secrets are — Wrangler prints what it finds in one, and this
+// workflow's logs are public. Where an OAuth app is configured for previews, preview.ts uploads the
+// pair to that gatekeeper's Preview base config instead; see resolveGatekeeperSecrets.
 
 import { writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
@@ -28,8 +30,9 @@ import { createHash } from "node:crypto";
 import { join, dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
-  findDeployablePackages, readWranglerConfig,
-  type BindingDecl, type ObservabilityConfig, type ServiceBinding, type WranglerConfig,
+  INTERNAL_WORKERS, gatekeeperShortName, isGatekeeperPackage, readDeployablePackages,
+  type BindingDecl, type DeployablePackage, type ObservabilityConfig, type ServiceBinding,
+  type WranglerConfig,
 } from "../release/manifest-lib.ts";
 
 /**
@@ -65,8 +68,15 @@ export interface PreviewOverrides {
   browser?: BindingDecl;
   /** Artifacts binding (closed beta). */
   artifacts?: BindingDecl;
+  /** Flagship binding. */
+  flagship?: FlagshipBinding[];
   /** Passed through untouched from the committed config. */
   unsafe?: unknown;
+}
+
+/** A Flagship binding: the app a worker reads feature flags from, in its own account. */
+interface FlagshipBinding extends BindingDecl {
+  app_id: string;
 }
 
 /**
@@ -86,25 +96,15 @@ export interface StagingConfig extends WranglerConfig {
   d1_databases?: BindingDecl[];
   /** Workers AI binding, injected for the backend. */
   ai?: BindingDecl;
+  /** Flagship binding, injected for the backend. */
+  flagship?: FlagshipBinding[];
   /** Passed through untouched from the committed config. */
   unsafe?: unknown;
   /** The per-preview overrides. */
   previews?: PreviewOverrides;
 }
 
-/** A deployable package as the generator sees it: its name and its parsed wrangler.jsonc. */
-export interface PackageConfig {
-  /** The workspace package directory name, which is also the worker name. */
-  name: string;
-  /** The parsed wrangler.jsonc. */
-  config: WranglerConfig;
-}
-
-/** A deployable package on disk, as {@link readPackages} returns it. */
-export interface DeployablePackage extends PackageConfig {
-  /** Absolute path to the package directory. */
-  dir: string;
-}
+type PackageConfig = Pick<DeployablePackage, "name" | "config">;
 
 /** The values every `apply*` function derives its config from. */
 interface PreviewContext {
@@ -112,6 +112,8 @@ interface PreviewContext {
   baseUrl: string;
   /** Every gatekeeper package name, sorted. */
   gatekeepers: string[];
+  /** The target account's Flagship app the backend reads UI flags from, if one is configured. */
+  flagshipAppId?: string;
 }
 
 /** The repository root. */
@@ -136,20 +138,6 @@ export const R2_MAX_BUCKET_NAME_LENGTH = 63;
 export const MAX_PREVIEW_NAME_LENGTH = 28;
 const PREVIEW_NAME_HASH_LENGTH = 8;
 
-const GATEKEEPER_PREFIX = "gatekeeper-";
-
-/** True for the packages that are gatekeeper workers (as opposed to the router and backend). */
-export function isGatekeeper(pkgName: string): boolean {
-  return pkgName.startsWith(GATEKEEPER_PREFIX);
-}
-
-/**
- * The vendor id a gatekeeper is reached by: `gatekeeper-mcp-portal` -> `mcp-portal`. Matches
- * manifest-lib.ts's shortName, and hence the `/gatekeeper/<short>` path the router serves.
- */
-export function gatekeeperShortName(pkgName: string): string {
-  return pkgName.slice(GATEKEEPER_PREFIX.length);
-}
 
 /**
  * The service binding name a gatekeeper is bound as: `gatekeeper-mcp-portal` ->
@@ -159,6 +147,52 @@ export function gatekeeperShortName(pkgName: string): string {
  */
 export function gatekeeperBindingName(pkgName: string): string {
   return pkgName.toUpperCase().replaceAll("-", "_");
+}
+
+// The tiers a preview's workers deploy in, first to last. A worker binds only workers of the tiers
+// before its own, because a binding can name a sibling preview only once that preview exists.
+const PREVIEW_TIERS = ["internal", "gatekeeper", "backend", "router"] as const;
+
+/** The tier a deployable package's preview is deployed in. */
+export function previewTier(pkgName: string): (typeof PREVIEW_TIERS)[number] {
+  if (INTERNAL_WORKERS.has(pkgName)) return "internal";
+  if (isGatekeeperPackage(pkgName)) return "gatekeeper";
+  if (pkgName === "workshop-backend") return "backend";
+  if (pkgName === "router") return "router";
+  throw new Error(`cannot build a preview config for package: ${pkgName}`);
+}
+
+/**
+ * The workers a preview is deleted from, in the groups they are deleted in, first group first: the
+ * tiers last to first, so that no worker is left bound to a preview that is gone. `workers` is
+ * whichever of the deployable packages carry the preview, which need not be all of them.
+ */
+export function previewDeletionOrder<T extends { name: string }>(workers: readonly T[]): T[][] {
+  return PREVIEW_TIERS.toReversed()
+      .map((tier) => workers.filter((pkg) => previewTier(pkg.name) === tier))
+      .filter((group) => group.length > 0);
+}
+
+/**
+ * A gatekeeper's preview config with every `previews.services` entry pointed at the preview of the
+ * internal worker it names. `previewIds` maps each internal worker that was deployed to its
+ * preview's id. An entry left without an id would bind the baseline worker and say nothing, so one
+ * that names a worker with no preview is refused.
+ */
+export function bindInternalPreviews(
+  pkgName: string,
+  config: StagingConfig,
+  previewIds: Readonly<Record<string, string>>,
+): StagingConfig {
+  const services = config.previews?.services?.map((service) => {
+    const id = Object.hasOwn(previewIds, service.service) ? previewIds[service.service] : undefined;
+    if (!id) {
+      throw new Error(`${pkgName}'s ${service.binding} names ${service.service}, which has no ` +
+          "preview for the binding to name");
+    }
+    return { ...service, preview_id: id };
+  });
+  return services ? { ...config, previews: { ...config.previews, services } } : config;
 }
 
 /**
@@ -333,6 +367,12 @@ function routerGatekeeperServices(gatekeepers: string[]): PreviewService[] {
   }));
 }
 
+function applyInternal(config: StagingConfig): void {
+  // Reached only through the bindings of the workers deployed after it, so it is told nothing of
+  // the instance: no origin, no mount, no resources.
+  config.previews = { observability: previewObservability(config) };
+}
+
 function applyGatekeeper(
   pkgName: string,
   config: StagingConfig,
@@ -359,27 +399,58 @@ function applyGatekeeper(
   if (kvNamespaces) config.previews.kv_namespaces = kvNamespaces;
   const r2Buckets = previewResourceBindings(config.r2_buckets);
   if (r2Buckets) config.previews.r2_buckets = r2Buckets;
+
+  // The few gatekeepers that bind a worker bind an internal one: bindInternalPreviews gives each
+  // entry its preview_id once the internal previews exist. No other worker has a preview when the
+  // gatekeepers deploy, so a binding to one would resolve to its baseline.
+  if (config.services) {
+    const stray = config.services.find(({ service }) => !INTERNAL_WORKERS.has(service));
+    if (stray) {
+      throw new Error(`${pkgName} binds ${stray.service}, which is not deployed before the ` +
+          "gatekeepers, so no preview of it exists for the binding to name");
+    }
+    config.previews.services = structuredClone(config.services);
+  }
 }
 
 function applyBackend(
   config: StagingConfig,
-  { baseUrl, gatekeepers }: PreviewContext,
+  { baseUrl, gatekeepers, flagshipAppId }: PreviewContext,
 ): void {
   // Injected rather than read from wrangler.jsonc, mirroring what manifest-lib.ts hardcodes for
   // every deployed backend (webFetch's toMarkdown conversion depends on it).
   config.ai = { binding: "WORKERS_AI" };
+  // Both Workshop UIs (workshop-frontend-experimental's `build:workshop-assets`), served by the backend itself, which
+  // picks the page by the cookie the `workshop-frontend-experimental` UI flag sets and clears
+  // (workshop-backend/src/ui-variant.ts), as internal deployments do. The worker runs first for
+  // every path so pages reach it; the router has no assets and forwards everything here.
+  config.assets = {
+    binding: "ASSETS",
+    directory: "../workshop-frontend-experimental/dist-workshop",
+    not_found_handling: "single-page-application",
+    run_worker_first: ["/*"],
+  };
+  // The Flagship app the `workshop-frontend-experimental` UI flag is read from (feature-flags.ts). Apps are per
+  // account, so it is deployment configuration named alongside the account (see resolveTarget);
+  // without one the binding is left out and the backend serves its default flags.
+  if (flagshipAppId) config.flagship = [{ binding: "FLAGS", app_id: flagshipAppId }];
+  else delete config.flagship;
   config.services = backendGatekeeperServices(gatekeepers, baseUrl);
   // The origin is the only value the backend needs that is safe to write down here: ADMINS and the
   // Cloudflare Access pair are uploaded as *secrets* instead, out of band, because Wrangler prints
   // every plain-text var's value in its deploy summary and this workflow's logs are public. See
   // {@link backendSecrets} and preview.ts.
-  config.vars = {
-    ...config.vars,
-    PUBLIC_BASE_URL: baseUrl,
-  };
+  config.vars = { ...config.vars, PUBLIC_BASE_URL: baseUrl };
   config.previews = {
     observability: previewObservability(config),
-    vars: { ...config.vars },
+    // Writes on, the bound at its most and feedback reports on, so that writes, grants, content
+    // reads and reports can be tried on a preview (docs/admin-access.md, docs/feedback-reports.md),
+    // but only there: the top-level vars are also the shared baseline's (see
+    // deployBaselineWorker() in preview.ts).
+    vars: {
+      ...config.vars, ADMIN_WORKSPACE_WRITES: "on", ADMIN_WORKSPACE_ACCESS_MAX: "content",
+      FEEDBACK_REPORTS: "on",
+    },
     ...(config.unsafe ? { unsafe: config.unsafe } : {}),
     // preview.ts patches each entry's preview_id once the gatekeeper previews exist.
     services: backendGatekeeperServices(gatekeepers, baseUrl),
@@ -388,6 +459,7 @@ function applyBackend(
     worker_loaders: previewResourceBindings(config.worker_loaders),
     ai: config.ai,
     ...(config.browser ? { browser: config.browser } : {}),
+    ...(config.flagship ? { flagship: config.flagship } : {}),
   };
 }
 
@@ -396,14 +468,16 @@ function applyRouter(config: StagingConfig, { gatekeepers }: PreviewContext): vo
   // reached through it. See routerPreviewUrl.
   config.workers_dev = true;
   config.preview_urls = true;
+  // No assets: every request goes on to the backend, which serves both Workshop UIs, as internal
+  // deployments do (see applyBackend).
+  delete config.assets;
   config.services = [
     { binding: "WORKSHOP_BACKEND", service: "workshop-backend" },
     ...routerGatekeeperServices(gatekeepers),
   ];
   config.previews = {
     observability: previewObservability(config),
-    // Patched with preview_ids for the backend and every gatekeeper by preview.ts. Static
-    // assets are not a `previews` key — the preview inherits the top-level `assets` stanza.
+    // Patched with preview_ids for the backend and every gatekeeper by preview.ts.
     services: structuredClone(config.services),
   };
 }
@@ -417,18 +491,21 @@ export function buildPreviewConfigs({
   packages,
   accountId,
   workersDevHost,
+  flagshipAppId,
 }: {
   previewName: string;
   packages: readonly PackageConfig[];
   accountId: string;
   workersDevHost: string;
+  /** The target account's Flagship app for the backend's UI flags; omitted, no binding. */
+  flagshipAppId?: string;
 }): Map<string, StagingConfig> {
   if (!accountId || !workersDevHost) {
     throw new Error("buildPreviewConfigs needs both accountId and workersDevHost");
   }
   const baseUrl = routerPreviewUrl(previewName, workersDevHost);
-  const gatekeepers = packages.map((pkg) => pkg.name).filter(isGatekeeper).toSorted();
-  const context: PreviewContext = { baseUrl, gatekeepers };
+  const gatekeepers = packages.map((pkg) => pkg.name).filter(isGatekeeperPackage).toSorted();
+  const context: PreviewContext = { baseUrl, gatekeepers, flagshipAppId };
   const configs = new Map<string, StagingConfig>();
 
   for (const pkg of packages) {
@@ -455,10 +532,11 @@ export function buildPreviewConfigs({
     delete config.routes;
     stripBaselineResources(config);
 
-    if (isGatekeeper(pkg.name)) applyGatekeeper(pkg.name, config, context);
-    else if (pkg.name === "workshop-backend") applyBackend(config, context);
-    else if (pkg.name === "router") applyRouter(config, context);
-    else throw new Error(`cannot build a preview config for package: ${pkg.name}`);
+    const tier = previewTier(pkg.name);
+    if (tier === "gatekeeper") applyGatekeeper(pkg.name, config, context);
+    else if (tier === "backend") applyBackend(config, context);
+    else if (tier === "router") applyRouter(config, context);
+    else applyInternal(config);
 
     configs.set(pkg.name, config);
   }
@@ -495,15 +573,20 @@ function assertBucketNamesFit(configs: Map<string, StagingConfig>): void {
  * gatekeeper's BASE_URL is derived from the host — setting one without the other would bake one
  * account's hostnames into another account's workers.
  *
+ * The account's Flagship app, which the backend reads UI flags from, rides along for the same
+ * reason (apps belong to one account), but is optional: without it the backend gets no binding.
+ *
  * The environment is read in the parameter defaults rather than the body so that
- * env-passthrough.test.ts, whose discovery is textual, can see both names.
+ * env-passthrough.test.ts, whose discovery is textual, can see every name.
  */
 export function resolveTarget({
   accountId = process.env.CLOUDFLARE_ACCOUNT_ID,
   workersDevHost = process.env.PREVIEW_WORKERS_DEV_HOST,
-}: { accountId?: string; workersDevHost?: string } = {}): {
+  flagshipAppId = process.env.PREVIEW_FLAGSHIP_APP_ID,
+}: { accountId?: string; workersDevHost?: string; flagshipAppId?: string } = {}): {
   accountId: string;
   workersDevHost: string;
+  flagshipAppId?: string;
 } {
   if (!accountId || !workersDevHost) {
     const missing = [
@@ -513,7 +596,7 @@ export function resolveTarget({
     throw new Error(`${missing.join(" and ")} must be set: together they name the Cloudflare ` +
         "account previews deploy to, and this repository deliberately hardcodes no default");
   }
-  return { accountId, workersDevHost };
+  return { accountId, workersDevHost, ...(flagshipAppId ? { flagshipAppId } : {}) };
 }
 
 /** The Cloudflare Access application that authenticates a preview. */
@@ -561,13 +644,13 @@ export function resolveAccess({
  * account is required, because `AiGatewayConfig` (ai-gateway.ts) throws without it. That throw
  * would otherwise land in a chat rather than in this deploy.
  *
- * The Run + Read token is not required with it. Every preview backend binds Workers AI (see
- * {@link applyBackend}), and the binding is the gateway transport whenever it is present: those
- * requests are pre-authenticated in-account, so neither inference nor a cost-log read needs a
- * token. Two configurations still do, and each is the deploy-time mirror of a constructor throw:
- * CF_AI_GATEWAY_USE_BINDING=false, which marks the gateway as living in a *different* account and
- * so forces the HTTPS transport, and the google provider, whose pi adapter refuses the binding's
- * fetch.
+ * The Run + Read token is not required with it. Every preview backend binds
+ * Workers AI (see {@link applyBackend}), and the binding is the gateway
+ * transport whenever it is present: those requests are pre-authenticated
+ * in-account, so neither inference nor a cost-log read needs a token. The one
+ * configuration that still does, and is the deploy-time mirror of a
+ * constructor throw, is `CF_AI_GATEWAY_USE_BINDING=false`, which marks the
+ * gateway as living in a different account and so forces the HTTPS transport.
  *
  * The environment is read in the parameter defaults rather than the body so that
  * env-passthrough.test.js, whose discovery is textual, can see every name.
@@ -611,17 +694,13 @@ export function resolveAiGateway({
     throw new Error(`CF_AI_GATEWAY_USE_BINDING must be "true" or "false", not ` +
         `"${rawUseBinding}": the backend reads any other value as unset.`);
   }
-  // The two AiGatewayConfig throws the Workers AI binding does not cover. Raised here so a
-  // half-configured preview fails its deploy rather than its first chat.
+  // The AiGatewayConfig throw the Workers AI binding does not cover. Raised
+  // here so a half-configured preview fails its deploy rather than its first
+  // chat.
   if (!apiToken && useBinding === "false") {
     throw new Error("CF_AI_GATEWAY_API_TOKEN must be set when CF_AI_GATEWAY_USE_BINDING is " +
         "false: opting out of the binding leaves the HTTPS transport, which needs a Run + Read " +
         "token. Drop the opt-out unless the gateway is in another account.");
-  }
-  if (!apiToken && providers?.split(",").some(p => p.trim() === "google")) {
-    throw new Error("CF_AI_GATEWAY_API_TOKEN must be set when the google provider is enabled: " +
-        "pi's Google adapter refuses a custom fetch, so Google inference cannot ride the Workers " +
-        "AI binding.");
   }
   return {
     CF_AI_GATEWAY: gateway,
@@ -636,6 +715,71 @@ export function resolveAiGateway({
 }
 
 /**
+ * Record one gatekeeper's OAuth app credentials under the variable names the worker reads them as.
+ *
+ * The pair moves together: a gatekeeper holding one half is not half-connectable, it throws "The
+ * GitHub gatekeeper is not configured." on the first click, so a typo in one secret's name fails
+ * the deploy rather than surfacing in a preview nobody is reading the logs of.
+ */
+function addOAuthApp(
+  into: Map<string, Record<string, string>>,
+  pkgName: string,
+  envPrefix: string,
+  clientId: string | undefined,
+  clientSecret: string | undefined,
+): void {
+  if (clientId && clientSecret) {
+    into.set(pkgName, { CLIENT_ID: clientId, CLIENT_SECRET: clientSecret });
+    return;
+  }
+  if (clientId || clientSecret) {
+    throw new Error(`${envPrefix}_CLIENT_ID and ${envPrefix}_CLIENT_SECRET must be set together: ` +
+        `they are one OAuth app, and ${pkgName} refuses to start a flow with half of it`);
+  }
+  console.warn(`${envPrefix}_CLIENT_ID is unset: ${pkgName} is deployed unconfigured, and ` +
+      "connecting it in this preview will fail.");
+}
+
+/**
+ * The OAuth app credentials a gatekeeper's previews are given, as `package name -> secrets`.
+ *
+ * Optional, per gatekeeper: an unconfigured one still deploys, and only that connector is dead in
+ * the preview — unlike {@link resolveAccess}, whose absence changes how the whole instance
+ * authenticates. Most gatekeepers have no preview OAuth app at all, which is why previews are for
+ * routing, auth and the agent first and third-party flows only where someone registered one.
+ *
+ * Registering one is not just a pair of secrets. A preview's redirect URI is
+ * `https://<preview>-router.<workers.dev subdomain>/gatekeeper/<short>/oauth`, and the host changes
+ * with every pull request — so the app's callback URL has to be
+ * `https://<workers.dev subdomain>/gatekeeper/<short>/oauth` with GitHub's wildcard matching left
+ * on, which is what lets each preview's subdomain validate against it. That also means any worker
+ * on that subdomain can receive an authorization code for this app, so the app it belongs to should
+ * be a throwaway registered for previews and never the one a real deployment uses.
+ *
+ * `PREVIEW_`-prefixed rather than the `GITHUB_CLIENT_ID` run-dev-server.ts reads from a developer's
+ * shell: GitHub refuses to store a repository secret whose name begins with `GITHUB_`, and the
+ * distinct name keeps the preview app and a maintainer's local app from being confused for one
+ * another.
+ *
+ * Adding a second gatekeeper is a parameter pair here, one `addOAuthApp` line, the matching pair in
+ * .github/workflows/preview.yml, and an entry in env-passthrough.test.ts.
+ *
+ * The environment is read in the parameter defaults rather than the body so that
+ * env-passthrough.test.ts, whose discovery is textual, can see every name.
+ */
+export function resolveGatekeeperSecrets({
+  githubClientId = process.env.PREVIEW_GITHUB_CLIENT_ID,
+  githubClientSecret = process.env.PREVIEW_GITHUB_CLIENT_SECRET,
+}: {
+  githubClientId?: string;
+  githubClientSecret?: string;
+} = {}): Map<string, Record<string, string>> {
+  const configured = new Map<string, Record<string, string>>();
+  addOAuthApp(configured, "gatekeeper-github", "PREVIEW_GITHUB", githubClientId, githubClientSecret);
+  return configured;
+}
+
+/**
  * The backend's secrets, keyed by the variable name it reads them as.
  *
  * These are deliberately *not* part of any generated config. Wrangler prints the value of every
@@ -644,8 +788,8 @@ export function resolveAiGateway({
  * are public — so a maintainer's email, the audience tag and the team domain would all end up
  * there. GitHub's secret masking does not save them either: it replaces exact occurrences of a
  * registered secret, and what reaches the log is a reformatted, truncated slice of one. preview.ts
- * uploads these over stdin instead, with `wrangler preview secret bulk`, which prints names and
- * `********`.
+ * uploads these over stdin instead, with `wrangler preview base-config secret bulk`, which prints
+ * names and `********`.
  *
  * Setting the Access pair is also what closes the password path — the backend's `login()` and
  * `createAccount()` both throw once CF_ACCESS_AUD is set — so DISABLE_PASSWORD_AUTH is not needed.
@@ -654,10 +798,12 @@ export function backendSecrets({
   admins = resolveAdmins(),
   access = resolveAccess(),
   aiGateway = resolveAiGateway(),
+  adminConfigSeed = resolveAdminConfigSeed(),
 }: {
   admins?: string[];
   access?: AccessConfig;
   aiGateway?: Record<string, string>;
+  adminConfigSeed?: Record<string, string>;
 } = {}): Record<string, string> {
   return {
     // A secret is always text, so the array goes over as JSON. `#isAdmin()` already accepts that
@@ -669,14 +815,39 @@ export function backendSecrets({
     // The gateway name and its account are not secret in the way the token is, but they travel the
     // same way rather than as vars: one mechanism, and nothing about the deployment in the log.
     ...aiGateway,
+    ...adminConfigSeed,
   };
 }
 
-/** Read every deployable package's wrangler.jsonc off disk. */
-export function readPackages(): DeployablePackage[] {
-  return findDeployablePackages(PACKAGES_DIR)
-      .map(({ name, dir }) => ({ name, dir, config: readWranglerConfig(dir) }));
+/**
+ * The Models tab's admin settings a preview starts with, from PREVIEW_ADMIN_CONFIG_SEED, as the
+ * backend's ADMIN_CONFIG_SEED (see effectiveAdminConfig in workshop-backend's admin-config.ts). A
+ * secret rather than a var, like the rest of backendSecrets, because the model ids it names are a
+ * deployment's own business. Empty when unset, and the preview starts from the defaults.
+ *
+ * Checked here only for being a JSON object. The backend ignores, whole, any seed that is not one
+ * or that sets a field outside the Models tab, and logs why; failing the deploy on the first case
+ * is cheap, while the second would need this script to keep its own copy of the field list.
+ *
+ * Like every base-config secret, an upload outlives the variable: unsetting the repository secret
+ * leaves the last value in place, so clear a seed by setting it to `{}`.
+ */
+export function resolveAdminConfigSeed(
+  { seed = process.env.PREVIEW_ADMIN_CONFIG_SEED }: { seed?: string } = {},
+): Record<string, string> {
+  if (!seed?.trim()) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(seed);
+  } catch {
+    throw new Error("PREVIEW_ADMIN_CONFIG_SEED is not JSON.");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("PREVIEW_ADMIN_CONFIG_SEED is not a JSON object.");
+  }
+  return { ADMIN_CONFIG_SEED: seed };
 }
+
 
 /** Write one package's generated preview config to its `wrangler.staging.jsonc`. */
 export function writePreviewConfig(pkgDir: string, config: StagingConfig): void {
@@ -696,13 +867,14 @@ export function generatePreviewConfigs(options: {
   packages: DeployablePackage[];
 } {
   const previewName = options.previewName ?? resolvePreviewName();
-  const { accountId, workersDevHost } = resolveTarget();
-  const packages = readPackages();
+  const { accountId, workersDevHost, flagshipAppId } = resolveTarget();
+  const packages = readDeployablePackages(PACKAGES_DIR);
   const configs = buildPreviewConfigs({
     previewName,
     packages,
     accountId,
     workersDevHost,
+    flagshipAppId,
   });
 
   for (const pkg of packages) {

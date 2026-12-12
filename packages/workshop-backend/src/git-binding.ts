@@ -1,0 +1,152 @@
+// The `env.GIT` binding: the RpcTarget behind the `Git` interface (worktree-binding.d.ts defines
+// the agent-facing contract), present in every gadget's env and in the agent's executeCode env.
+//
+// Minted per loopback session by the overseer's binding-loopback dispatch (startGatekeeperSession,
+// target type "git"). It grants nothing its callers couldn't already reach: reading a commit
+// requires knowing its full id (never a guessable abbreviation; see
+// WorkspaceGitCache.resolveCommitId), and writing only adds content-addressed objects to the
+// workspace's git store, never moving anything that names a commit.
+//
+// Its worktrees are the same WorktreeSessionImpl the agent's worktree bindings use, over an
+// InMemoryWorktree in place of the agent turn's state: uncommitted content lives in the session
+// object and dies with it, while commit() writes to the workspace's git store like any other
+// worktree commit, leaving the commit id as the only durable handle.
+
+import { RpcTarget } from "cloudflare:workers";
+import { validateRpc } from "capnweb-validate";
+import type { CommitMetadata, Git, Worktree } from "./worktree-binding";
+import type { AiChatAuthorInfo } from "@gadgets/workshop-shared/api";
+import { applyCodeChange, type FileChange, type FileContent } from "@gadgets/workshop-shared/code-change";
+
+import { assertNotGitlink, type WorkspaceGitCache } from "./git-cache";
+import type { WorktreeTurnAccess } from "./agent";
+import { WorktreeSessionImpl, type WorktreeRecordView, type WorktreeSessionHost }
+  from "./worktree-session";
+
+/** What the binding needs from the overseer: the workspace's git plumbing. */
+export interface GitBindingHost {
+  gitCache: WorkspaceGitCache;
+}
+
+// The WorktreeTurnAccess methods all take a worktree id, but an InMemoryWorktree is a single
+// worktree with no registry record, so the id is meaningless: it only keys the one-entry change
+// applyCodeChange takes.
+const IN_MEMORY_WORKTREE_ID = 0;
+
+/**
+ * One in-memory worktree's state, supplying both halves a WorktreeSessionImpl resolves against:
+ * the turn half (overlay, removals, buffered effects) and the host half (git plumbing, and the
+ * head a registry record would otherwise hold). Changes apply immediately and commits advance the
+ * head immediately -- there is no step barrier to buffer for. Like the agent turn's content, the
+ * overlay and removal maps are replaced rather than mutated, so a session operation iterating one
+ * across an await sees a consistent snapshot.
+ */
+export class InMemoryWorktree implements WorktreeTurnAccess, WorktreeSessionHost {
+  #head: string;
+  #files = new Map<string, FileContent>();  // replaced, never mutated
+  #removed = new Set<string>();  // likewise
+  #revision = 0;
+
+  constructor(readonly gitCache: WorkspaceGitCache, private base: string) {
+    this.#head = base;
+  }
+
+  // WorktreeSessionHost (beyond the git plumbing above)
+
+  getWorktreeRecord(): WorktreeRecordView {
+    return { headCommit: this.#head };
+  }
+
+  // WorktreeTurnAccess
+
+  getBaseCommit(): string {
+    return this.base;
+  }
+
+  getBufferedHead(): undefined {
+    // Commits advance the head immediately (see getWorktreeRecord); nothing is ever buffered.
+    return undefined;
+  }
+
+  getOverlayFiles(): ReadonlyMap<string, FileContent> {
+    return this.#files;
+  }
+
+  getRemovedPaths(): ReadonlySet<string> {
+    return this.#removed;
+  }
+
+  async readFile(_worktreeId: unknown, path: string): Promise<string | undefined> {
+    const textOf = (value: FileContent) => {
+      assertNotGitlink(path, value);
+      return typeof value === "string" ? value
+        : this.gitCache.readTextBlob(value.oid, undefined, path);
+    };
+    let existing = this.#files.get(path);
+    if (existing !== undefined) return textOf(existing);
+    if (this.#removed.has(path)) return undefined;
+    let text = await this.gitCache.readFileAtCommitIfExists(this.base, path, { limited: true });
+    // A concurrent call may have written or deleted the file while the read was in flight;
+    // its change wins over the base text.
+    if (this.#files.has(path)) return textOf(this.#files.get(path)!);
+    if (this.#removed.has(path) || text === undefined) return undefined;
+    // Fault the base text into the overlay, so a following edit applies against it.
+    this.#files = new Map(this.#files).set(path, text);
+    return text;
+  }
+
+  appendChange(_worktreeId: unknown, path: string, change: FileChange): void {
+    let content = applyCodeChange(new Map([[IN_MEMORY_WORKTREE_ID, this.#files]]),
+                                  { [IN_MEMORY_WORKTREE_ID]: [[path, change]] });
+    this.#files = content.get(IN_MEMORY_WORKTREE_ID)!;
+    let removed = new Set(this.#removed);
+    if ("remove" in change) {
+      removed.add(path);
+    } else {
+      removed.delete(path);
+    }
+    this.#removed = removed;
+    this.#revision++;
+  }
+
+  appendCommit(_worktreeId: unknown, commit: string): void {
+    this.#head = commit;
+  }
+
+  reRoot(_worktreeId: unknown, commit: string): void {
+    this.base = commit;
+    this.#files = new Map();
+    this.#removed = new Set();
+    this.#revision++;
+  }
+
+  getRevision(): number {
+    return this.#revision;
+  }
+}
+
+/** The `env.GIT` binding. */
+@validateRpc()
+export class GitImpl extends RpcTarget implements Git {
+  /**
+   * `author` resolves the identity commits are attributed to, matching how the caller's commits
+   * through the agent's own worktree bindings would be. Called only when a worktree commits.
+   */
+  constructor(private host: GitBindingHost, private author: () => Promise<AiChatAuthorInfo>) {
+    super();
+  }
+
+  async newWorktree(commitId: string): Promise<Worktree> {
+    let base = await this.host.gitCache.fetchCommit(commitId);
+    let worktree = new InMemoryWorktree(this.host.gitCache, base);
+    return new WorktreeSessionImpl(worktree, IN_MEMORY_WORKTREE_ID, worktree, this.author);
+  }
+
+  async readCommit(commitId: string): Promise<CommitMetadata> {
+    let oid = this.host.gitCache.resolveCommitId(commitId);
+    // Pulls only the commit object itself, if absent -- unlike newWorktree, which wants the tree.
+    await this.host.gitCache.ensureObject(oid, { type: "commit" });
+    let { parents, message, author, committer } = this.host.gitCache.readCommitObject(oid);
+    return { parents, message, author, committer };
+  }
+}

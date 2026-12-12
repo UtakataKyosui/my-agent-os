@@ -3,7 +3,9 @@ import { skipRpcValidation, validateRpc } from "capnweb-validate";
 import {
   ApprovalQueue,
   stripTrailingSlashes,
+  workerVersionTag,
   type AccountDescription,
+  type ConnectHandoff,
   type Gatekeeper,
   type GatekeeperConnectCallback,
   type GatekeeperConnectOptions,
@@ -14,13 +16,22 @@ import {
   type ResourceDescription,
   type SupportedResource,
   type VendorDescription,
+  resourceTypeUrlPattern,
 } from "@gadgets/workshop-shared/gatekeeper";
+import { codeSpan } from "@gadgets/gatekeeper-kit/action-description";
+import { connectHandoffPageHtml, htmlResponse } from "@gadgets/gatekeeper-kit/connect-pages";
+import { commitStagedCredentials, stageCredentials } from "@gadgets/gatekeeper-kit/credential-stage";
+import { KvTtlCache } from "@gadgets/gatekeeper-kit/cache";
+import { clearCredentialExpiryLatch, notifyCredentialsExpiredOnce } from "@gadgets/gatekeeper-kit/credential-expiry";
+import { formatSubresourceId, parseSubresourceId } from "@gadgets/gatekeeper-kit/subresource-ids";
+import { CredentialCoordinator, CredentialsExpiredError } from "@gadgets/gatekeeper-kit/credentials";
 import {
   ZoomInfoApi,
   ZoomInfoApiError,
   deriveCodeChallenge,
   exchangeAuthCode,
   generateCodeVerifier,
+  isGrantRefused,
   refreshAccessToken,
   resolveOAuthConfig,
   type JsonApiDoc,
@@ -77,6 +88,7 @@ import type {
   UsageLimit,
   ZoomInfoSession,
 } from "./types";
+import { AUTO_APPROVABLE_KINDS, enrichmentActionDescription } from "./zoominfo-actions";
 import TYPES_CODE from "./types.txt";
 import ZOOMINFO_LOGO_SVG from "./zoominfo-logo.svg";
 import ZOOMINFO_ACCOUNT_CONFIGURATOR_HTML from "./generated/account-configurator-ui.txt";
@@ -95,12 +107,41 @@ type StoredNonce = {
   value: string;
   expiresAt: number;
   stage: "initiation" | "oauth";
+  /**
+   * Set when this flow reconnects an existing account, so its grant is staged rather than made
+   * live. The mode travels with the flow instead of living on the account: committing one
+   * reconnect while another is in flight must not change how that other flow lands.
+   */
+  reconnect?: true;
 };
 
 type StoredIdentity = {
   displayName?: string;
   uniqueName?: string;
 };
+
+/**
+ * The values a token grant is persisted as, in the kit's CredentialCoordinator (see UserAccount);
+ * staged whole during a reconnect (see commitReconnect).
+ */
+type StoredGrant = {
+  refreshToken: string;
+  accessToken: string;
+  accessTokenExpiresAt: number;
+  scopes: string[];
+  identity: StoredIdentity;
+  /**
+   * The ZoomInfo user the grant acts for, as its ID token names them (see readIdToken). Absent from
+   * a grant stored before the gatekeeper kept it, until a refresh learns it (see getAccessToken).
+   */
+  userId?: string;
+};
+
+/**
+ * An access token and the ZoomInfo user it acts for, read together so a read reports the user whose
+ * token fetched its data (see ZoomInfoSessionImpl.#observe).
+ */
+type ZoomInfoAccess = { accessToken: string; userId: string };
 
 type ZoomInfoGatekeeperImplProps = {
   userObjectId: string;
@@ -109,7 +150,6 @@ type ZoomInfoGatekeeperImplProps = {
 const NONCE_BYTES = 32;
 const INITIATION_NONCE_LIFETIME_MS = 10 * 60 * 1000;
 const OAUTH_NONCE_LIFETIME_MS = 10 * 60 * 1000;
-const ACCESS_TOKEN_SAFETY_MS = 60 * 1000;
 const CONNECT_TIMEOUT_MS = 60 * 60 * 1000;
 // Lookup taxonomies (industries, job functions, intent topics, entitled enrich fields, …) are
 // effectively static reference data, so we cache them per account binding for a day to avoid
@@ -139,6 +179,7 @@ const ZOOMINFO_LOGO_URL = `data:image/svg+xml,${encodeURIComponent(ZOOMINFO_LOGO
 
 // Whole-account catch-all resource (matches any URL), like other single-tenant gatekeepers.
 const ACCOUNT_RESOURCE: SupportedResource = {
+  id: "account",
   urlPattern: "https://*",
   title: "ZoomInfo Account",
   description:
@@ -152,14 +193,6 @@ const SUPPORTED_RESOURCES: SupportedResource[] = [ACCOUNT_RESOURCE];
 // Canonical URL for the connected account. ZoomInfo has no per-user public profile URL, so we use
 // the app home; the binding is whole-account regardless.
 const ACCOUNT_URL = "https://app.zoominfo.com/";
-
-const SELF_CLOSING_HTML = `<!DOCTYPE html>
-<html lang="en">
-  <body>
-    <script type="text/javascript">window.close();</script>
-    <p>Authorization complete. You may close this tab and return to Cloudflare OS.</p>
-  </body>
-</html>`;
 
 const INVALID_LINK_HTML = `<!DOCTYPE html>
 <html lang="en">
@@ -186,6 +219,12 @@ const NOT_CONFIGURED_HTML = `<!DOCTYPE html>
 
 // ---------------------------------------------------------------------------
 // Small helpers
+
+// A list of agent-chosen names (fields, topics) for an enrichment summary, which sits in the
+// description's prose and the title: one code span, so no name can open Markdown or HTML there.
+function fieldList(names: readonly (string | number)[]): string {
+  return names.length ? codeSpan(names.join(", ")) : "(none)";
+}
 
 function hexEncode(bytes: Uint8Array): string {
   return [...bytes].map(byte => byte.toString(16).padStart(2, "0")).join("");
@@ -219,26 +258,32 @@ function ensureConfigured(env: Env): asserts env is Env & { CLIENT_ID: string; C
   }
 }
 
-// Best-effort decode of an OIDC ID token's claims (no signature check — it came straight from the
-// token endpoint over TLS). Used only to give the connected account a friendly display name.
-function parseIdTokenClaims(idToken: string | null): StoredIdentity {
-  if (!idToken) return {};
-  const parts = idToken.split(".");
-  if (parts.length < 2) return {};
+// Decodes the OIDC ID token ZoomInfo's token endpoint returns with every grant. It came straight
+// from that endpoint over TLS, answering this client's own authenticated request, so its signature
+// needs no check (OpenID Connect Core §3.1.3.7), though it must be addressed to this client. Its
+// `sub`, which the identity provider never reassigns, is the connected user's ID (`userId`); the
+// other claims only name them for display, and may change.
+function readIdToken(idToken: string | null, clientId: string): { userId?: string; identity: StoredIdentity } {
+  if (!idToken) return { identity: {} };
   try {
-    const payload = parts[1].replace(/-/g, "+").replace(/_/g, "/");
-    const json = JSON.parse(atob(payload)) as {
+    const payload = idToken.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+    const json = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(payload), c => c.charCodeAt(0)))) as {
+      aud?: string | string[];
       name?: string;
       email?: string;
       preferred_username?: string;
       sub?: string;
     };
+    if (![json.aud].flat().includes(clientId)) return { identity: {} };
     return {
-      displayName: json.name || json.email || json.preferred_username,
-      uniqueName: json.email || json.preferred_username || json.sub,
+      userId: typeof json.sub === "string" && json.sub !== "" ? json.sub : undefined,
+      identity: {
+        displayName: json.name || json.email || json.preferred_username,
+        uniqueName: json.email || json.preferred_username || json.sub,
+      },
     };
   } catch {
-    return {};
+    return { identity: {} };
   }
 }
 
@@ -305,12 +350,12 @@ export default {
       const stub: DurableObjectStub<UserAccount> = ctx.exports.UserAccount.get(
         ctx.exports.UserAccount.idFromString(doId),
       );
-      const accepted = await stub.acceptAuthCode(code, oauthNonce);
-      if (!accepted) {
+      const handoff = await stub.acceptAuthCode(code, oauthNonce);
+      if (!handoff) {
         return new Response(INVALID_LINK_HTML, { headers: { "Content-Type": "text/html; charset=utf-8" } });
       }
 
-      return new Response(SELF_CLOSING_HTML, { headers: { "Content-Type": "text/html; charset=utf-8" } });
+      return htmlResponse(connectHandoffPageHtml(handoff));
     }
 
     return new Response("Not Found", { status: 404 });
@@ -337,6 +382,10 @@ export class GatekeeperVendor extends WorkerEntrypoint<Env> implements Gatekeepe
     };
   }
 
+  async versionTag(): Promise<string | undefined> {
+    return workerVersionTag(this.env);
+  }
+
   async connectAccount(
     callback: Fetcher<GatekeeperConnectCallback>,
     _options?: GatekeeperConnectOptions,
@@ -361,8 +410,71 @@ export class GatekeeperVendor extends WorkerEntrypoint<Env> implements Gatekeepe
 // tokens (persisting rotated refresh tokens).
 
 export class UserAccount extends DurableObject<Env> {
+  // ZoomInfo refresh tokens are single-use. The coordinator redeems one once for overlapping reads,
+  // and drops what a refresh minted when a reconnect or revoke replaced the grant it refreshed.
+  readonly #creds = new CredentialCoordinator<StoredGrant>(this.ctx.storage.kv, {
+    // A grant whose user isn't known yet reads as expired, so its next use refreshes it to learn
+    // them from the ID token ZoomInfo returns with every refresh.
+    expiresAt: grant => grant.userId === undefined ? 0 : grant.accessTokenExpiresAt,
+    // The layout before the kit, one key per value.
+    legacyKeys: ["accessToken", "accessTokenExpiresAt", "refreshToken", "scopes", "identity"],
+    upgrade: kv => {
+      const accessToken = kv.get<string>("accessToken");
+      const refreshToken = kv.get<string>("refreshToken");
+      if (!accessToken || !refreshToken) return undefined;
+      return {
+        accessToken,
+        refreshToken,
+        accessTokenExpiresAt: kv.get<number>("accessTokenExpiresAt") ?? 0,
+        scopes: kv.get<string[]>("scopes") ?? [],
+        identity: kv.get<StoredIdentity>("identity") ?? {},
+      };
+    },
+    // No `discardMint`: ZoomInfo exposes no token-revocation endpoint, so a mint a reconnect or
+    // revoke overtook is dropped unrevoked.
+    vendorId: "zoominfo",
+  });
+
+  /** How the coordinator refreshes a grant and announces its death to the Workshop. */
+  readonly #recovery = {
+    refresh: async (grant: StoredGrant): Promise<StoredGrant> => {
+      ensureConfigured(this.env);
+      let refreshed;
+      try {
+        refreshed = await refreshAccessToken(grant.refreshToken, grant.scopes, this.env.CLIENT_ID,
+          this.env.CLIENT_SECRET, resolveOAuthConfig(this.env).tokenUrl);
+      } catch (err) {
+        // Only ZoomInfo refusing the refresh token itself proves the grant dead. A client or
+        // configuration error, a rate limit or an outage throws as itself, and the next read
+        // retries the refresh.
+        if (isGrantRefused(err)) {
+          throw new CredentialsExpiredError(
+            "ZoomInfo credentials have expired or been revoked. Please reconnect the account.", { cause: err });
+        }
+        throw err;
+      }
+      const userId = readIdToken(refreshed.idToken, this.env.CLIENT_ID).userId ?? grant.userId;
+      if (grant.userId !== undefined && userId !== grant.userId) {
+        throw new CredentialsExpiredError(
+          "ZoomInfo named a different user for this connection. Please reconnect the account.");
+      }
+      return {
+        ...grant,
+        accessToken: refreshed.accessToken,
+        accessTokenExpiresAt: Date.now() + refreshed.expiresIn * 1000,
+        // ZoomInfo rotates refresh tokens: keep the new one, never the consumed one.
+        refreshToken: refreshed.refreshToken ?? grant.refreshToken,
+        scopes: refreshed.scopes.length > 0 ? refreshed.scopes : grant.scopes,
+        // Still absent when ZoomInfo didn't identify the user: getAccessToken refuses the grant
+        // from then on.
+        userId,
+      };
+    },
+    notify: () => this.noteCredentialsExpired(),
+  };
+
   async setCallback(callback: Fetcher<GatekeeperConnectCallback>, initiationNonce: string): Promise<void> {
-    if (!this.ctx.storage.kv.get<string>("refreshToken")) {
+    if (this.#creds.stored() === undefined) {
       await this.ctx.storage.setAlarm(Date.now() + CONNECT_TIMEOUT_MS);
     }
     this.ctx.storage.kv.put("callback", callback);
@@ -374,12 +486,12 @@ export class UserAccount extends DurableObject<Env> {
   }
 
   async prepareReconnect(initiationNonce: string): Promise<void> {
-    this.ctx.storage.kv.put("reconnecting", true);
-    this.ctx.storage.kv.put("expiredNotified", false);
+    clearCredentialExpiryLatch(this.ctx.storage.kv);
     this.ctx.storage.kv.put<StoredNonce>("nonce", {
       value: initiationNonce,
       expiresAt: Date.now() + INITIATION_NONCE_LIFETIME_MS,
       stage: "initiation",
+      reconnect: true,
     });
   }
 
@@ -402,19 +514,24 @@ export class UserAccount extends DurableObject<Env> {
       value: oauthNonce,
       expiresAt: Date.now() + OAUTH_NONCE_LIFETIME_MS,
       stage: "oauth",
+      reconnect: stored.reconnect,
     });
     this.ctx.storage.kv.put("codeVerifier", codeVerifier);
     return { oauthNonce, codeChallenge };
   }
 
-  async acceptAuthCode(code: string, oauthNonce: string): Promise<boolean> {
+  /**
+   * Finishes the OAuth code exchange and returns the handoff for the page the browser lands on, or
+   * null when the callback's nonce doesn't match.
+   */
+  async acceptAuthCode(code: string, oauthNonce: string): Promise<ConnectHandoff | null> {
     const stored = this.ctx.storage.kv.get<StoredNonce>("nonce");
     if (!stored || stored.stage !== "oauth" || Date.now() >= stored.expiresAt ||
         !constantTimeEqual(stored.value, oauthNonce)) {
-      return false;
+      return null;
     }
     const codeVerifier = this.ctx.storage.kv.get<string>("codeVerifier");
-    if (!codeVerifier) return false;
+    if (!codeVerifier) return null;
     this.ctx.storage.kv.delete("nonce");
     this.ctx.storage.kv.delete("codeVerifier");
 
@@ -437,84 +554,93 @@ export class UserAccount extends DurableObject<Env> {
       throw new Error("ZoomInfo did not return a refresh token.");
     }
 
-    this.ctx.storage.kv.put("refreshToken", grant.refreshToken);
-    this.ctx.storage.kv.put("accessToken", grant.accessToken);
-    this.ctx.storage.kv.put("accessTokenExpiresAt", Date.now() + grant.expiresIn * 1000);
-    this.ctx.storage.kv.put("scopes", grant.scopes);
-    this.ctx.storage.kv.put<StoredIdentity>("identity", parseIdTokenClaims(grant.idToken));
-    this.ctx.storage.kv.put("expiredNotified", false);
+    // The user's ID is what every read reports, so a grant ZoomInfo doesn't identify is refused
+    // rather than connected under some other name.
+    const { userId, identity } = readIdToken(grant.idToken, this.env.CLIENT_ID);
+    if (!userId) {
+      throw new Error("ZoomInfo did not identify the user who signed in, so the account can't be connected.");
+    }
+    const storedGrant: StoredGrant = {
+      refreshToken: grant.refreshToken,
+      accessToken: grant.accessToken,
+      accessTokenExpiresAt: Date.now() + grant.expiresIn * 1000,
+      scopes: grant.scopes,
+      identity,
+      userId,
+    };
 
-    const reconnecting = this.ctx.storage.kv.get<boolean>("reconnecting");
-    if (reconnecting) {
-      this.ctx.storage.kv.delete("reconnecting");
-      await callback.credentialsRestored();
+    let handoff: ConnectHandoff;
+    if (stored.reconnect) {
+      // The reconnect URL is a bearer capability, so the new grant is only staged until the Workshop
+      // has confirmed the browser that finished the flow is the owner's (see commitReconnect). Bound
+      // gadgets keep reading the current token meanwhile.
+      const stageId = stageCredentials(this.ctx.storage.kv, storedGrant, Date.now());
+      handoff = await callback.reconnectComplete(stageId);
     } else {
+      this.#creds.connect(storedGrant);
       try {
         const props: ZoomInfoGatekeeperImplProps = { userObjectId: this.ctx.id.toString() };
-        await callback.complete(this.ctx.exports.GatekeeperUserImpl({ props }));
+        handoff = await callback.complete(this.ctx.exports.GatekeeperUserImpl({ props }));
       } catch (err) {
-        this.ctx.storage.kv.delete("refreshToken");
-        this.ctx.storage.kv.delete("accessToken");
+        this.#creds.clear();
         throw err;
       }
     }
 
     await this.ctx.storage.deleteAlarm();
-    return true;
+    return handoff;
   }
 
-  async getAccessToken(): Promise<string> {
-    const token = this.ctx.storage.kv.get<string>("accessToken");
-    const expiresAt = this.ctx.storage.kv.get<number>("accessTokenExpiresAt") ?? 0;
-    if (token && Date.now() < expiresAt - ACCESS_TOKEN_SAFETY_MS) {
-      return token;
-    }
+  /** Makes the grant staged under `stageId` live; see GatekeeperUser.commitReconnect. */
+  async commitReconnect(stageId: string): Promise<void> {
+    const grant = commitStagedCredentials<StoredGrant>(this.ctx.storage.kv, Date.now(), stageId);
+    if (!grant) throw new Error("No reconnect is awaiting confirmation. Please try again.");
+    this.#creds.connect(grant);
+  }
 
-    const refreshToken = this.ctx.storage.kv.get<string>("refreshToken");
-    if (!refreshToken) {
-      throw new Error("ZoomInfo credentials have not been configured for this account.");
+  /**
+   * A current access token and the ZoomInfo user it acts for. A connection made before the user's
+   * ID was kept has none, so its first use refreshes the grant early to learn it from the ID token
+   * ZoomInfo returns with every refresh; one ZoomInfo still doesn't identify must be reconnected,
+   * as must one whose refresh names another user (see #recovery).
+   */
+  async getAccessToken(): Promise<ZoomInfoAccess> {
+    const { creds, identity } = await this.#creds.snapshot(this.#recovery.refresh, this.#recovery);
+    if (creds.userId === undefined) {
+      // Retired, so later reads refuse it without redeeming another single-use refresh token or
+      // announcing it again. The rotated token stays stored until a reconnect replaces it.
+      await this.#creds.adjudicateRejection(identity, { notify: this.#recovery.notify });
+      throw new Error(
+        "ZoomInfo hasn't identified which ZoomInfo user this connection belongs to. Please reconnect the account.");
     }
-    ensureConfigured(this.env);
-    const oauth = resolveOAuthConfig(this.env);
+    return { accessToken: creds.accessToken, userId: creds.userId };
+  }
 
-    let grant;
-    try {
-      grant = await refreshAccessToken(refreshToken, this.env.CLIENT_ID, this.env.CLIENT_SECRET, oauth.tokenUrl);
-    } catch (err) {
-      if (err instanceof ZoomInfoApiError && (err.isAuthError || err.status === 400)) {
-        await this.noteCredentialsExpired();
-      }
-      throw err;
-    }
-
-    this.ctx.storage.kv.put("accessToken", grant.accessToken);
-    this.ctx.storage.kv.put("accessTokenExpiresAt", Date.now() + grant.expiresIn * 1000);
-    // ZoomInfo rotates refresh tokens: always persist the new one and drop the consumed one.
-    if (grant.refreshToken) this.ctx.storage.kv.put("refreshToken", grant.refreshToken);
-    if (grant.scopes.length > 0) this.ctx.storage.kv.put("scopes", grant.scopes);
-    return grant.accessToken;
+  /** The ZoomInfo user this connection acts for, learned as getAccessToken() does when unknown. */
+  async getUserId(): Promise<string> {
+    return this.#creds.stored()?.userId ?? (await this.getAccessToken()).userId;
   }
 
   async getIdentity(): Promise<StoredIdentity> {
-    return this.ctx.storage.kv.get<StoredIdentity>("identity") ?? {};
+    return this.#creds.stored()?.identity ?? {};
   }
 
   async noteCredentialsExpired(): Promise<void> {
-    if (this.ctx.storage.kv.get<boolean>("expiredNotified")) return;
-    this.ctx.storage.kv.put("expiredNotified", true);
-    const callback = this.ctx.storage.kv.get<Fetcher<GatekeeperConnectCallback>>("callback");
-    if (callback) await callback.credentialsExpired();
+    await notifyCredentialsExpiredOnce(this.ctx.storage.kv,
+      this.ctx.storage.kv.get<Fetcher<GatekeeperConnectCallback>>("callback"), "zoominfo");
   }
 
   async alarm(): Promise<void> {
-    if (!this.ctx.storage.kv.get<string>("refreshToken")) {
+    if (this.#creds.stored() === undefined) {
       await this.ctx.storage.deleteAll();
     }
   }
 
   async revoke(): Promise<void> {
-    // ZoomInfo exposes no token-revocation endpoint; drop the local credentials. The user can
-    // revoke the app's access from their ZoomInfo admin settings.
+    // Fence before the first await, so a refresh still in flight is never stored, not even into the
+    // wiped account. ZoomInfo exposes no token-revocation endpoint; the user can revoke the app's
+    // access from their ZoomInfo admin settings.
+    this.#creds.clear();
     await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.deleteAll();
   }
@@ -564,6 +690,7 @@ export class GatekeeperUserImpl extends WorkerEntrypoint<Env, GatekeeperUserImpl
   }
 
   async startResourceConfigurator(resourceUrlPattern: string): Promise<ResourceConfiguratorFrame> {
+    resourceUrlPattern = resourceTypeUrlPattern(await this.getSupportedResources(), resourceUrlPattern);
     if (resourceUrlPattern !== ACCOUNT_RESOURCE.urlPattern) {
       throw new Error(`Unsupported ZoomInfo resource configurator type: ${resourceUrlPattern}`);
     }
@@ -583,9 +710,14 @@ export class GatekeeperUserImpl extends WorkerEntrypoint<Env, GatekeeperUserImpl
     return { url: `${getBaseUrl(this.env)}/${this.ctx.props.userObjectId}/${initiationNonce}` };
   }
 
+  async commitReconnect(stageId: string): Promise<void> {
+    await this.#userAccount().commitReconnect(stageId);
+  }
+
   /**
-   * ZoomInfo uses the private-only observer strategy. The verifier is never consulted, but the
-   * overseer mints one on every collaborator open, so getVerifier must still return a valid stub.
+   * ZoomInfo uses the private-only observer strategy. The verifier is never consulted, since
+   * addObserver() and verifyObserverAccess() refuse every observer, but the overseer mints one on
+   * every collaborator open, so getVerifier must still return a valid stub.
    */
   @skipRpcValidation()
   async getVerifier(): Promise<Fetcher<GatekeeperUserVerifier>> {
@@ -593,7 +725,8 @@ export class GatekeeperUserImpl extends WorkerEntrypoint<Env, GatekeeperUserImpl
   }
 }
 
-// A trivial verifier since ZoomInfoGatekeeperImpl refuses all non-owner observers.
+// A trivial verifier since ZoomInfoGatekeeperImpl refuses every observer, the owner's other
+// connections included.
 @validateRpc()
 export class ZoomInfoVerifier extends WorkerEntrypoint<Env> implements GatekeeperUserVerifier {
   verify(): void {}
@@ -638,11 +771,7 @@ export class ZoomInfoGatekeeperImpl extends DurableObject<Env, ZoomInfoGatekeepe
   }
 
   async getAutoApprovableActions() {
-    return [];
-  }
-
-  #makeApi(account: DurableObjectStub<UserAccount>): ZoomInfoApi {
-    return new ZoomInfoApi(() => account.getAccessToken(), resolveOAuthConfig(this.env).apiBaseUrl);
+    return AUTO_APPROVABLE_KINDS;
   }
 
   async startSession(approvalQueue: RpcStub<ApprovalQueue>): Promise<ZoomInfoSession> {
@@ -651,10 +780,13 @@ export class ZoomInfoGatekeeperImpl extends DurableObject<Env, ZoomInfoGatekeepe
   }
 
   /**
-   * Approved: replay the queued enrichment against ZoomInfo (spending credits) and store the result
-   * for the Gadget to read via getEnrichmentResult(). A ZoomInfo failure is recorded as a "failed"
-   * outcome rather than re-thrown: the action is considered resolved (we don't want the overseer to
-   * retry a paid operation that may have already charged credits), and the Gadget sees the failure.
+   * Approved: replay the queued enrichment against ZoomInfo (spending credits) and store the result,
+   * with the ZoomInfo user whose token produced it, for the Gadget to read via getEnrichmentResult().
+   * A ZoomInfo failure is recorded as a "failed" outcome rather than re-thrown: the action is
+   * considered resolved (we don't want the overseer to retry a paid operation that may have already
+   * charged credits), and the Gadget sees the failure. Failing to get a token, the user's ID with
+   * it, happens before anything is spent, so it throws and leaves the enrichment pending, to be
+   * approved again once the account is reconnected.
    */
   async applyAction(action: number): Promise<void> {
     const store = new EnrichmentStore(this.ctx.storage.kv);
@@ -663,13 +795,16 @@ export class ZoomInfoGatekeeperImpl extends DurableObject<Env, ZoomInfoGatekeepe
       throw new Error(`Unknown pending ZoomInfo enrichment: ${action}`);
     }
     const account = this.#userAccount();
+    const { accessToken, userId } = await account.getAccessToken();
+    const api = new ZoomInfoApi(async () => accessToken, resolveOAuthConfig(this.env).apiBaseUrl);
     try {
-      const result = await callZoomInfo(account, () => performEnrichment(this.#makeApi(account), pending));
-      store.putResult(action, { status: "ready", result });
+      const result = await callZoomInfo(account, () => performEnrichment(api, pending));
+      store.putResult(action, { status: "ready", result, userId });
     } catch (error) {
       store.putResult(action, {
         status: "failed",
         message: error instanceof Error ? error.message : String(error),
+        userId,
       });
     }
     store.removePending(action);
@@ -698,7 +833,10 @@ export class ZoomInfoGatekeeperImpl extends DurableObject<Env, ZoomInfoGatekeepe
   /**
    * Observer tracking — strategy A (private-only). This whole-account binding exposes licensed,
    * entitlement-dependent data and account-specific intelligence, and ZoomInfo provides no ACL
-   * oracle that can prove another account could read every historical result.
+   * oracle that can prove another account could read every historical result. Reads now report
+   * their ZoomInfo user as a subresource, which verifyObserverAccess() grants to nobody; this keeps
+   * refusing every observer, for the reads made before they reported it and for the enrichment
+   * outcomes stored then, which are still read without one.
    */
   async addObserver(_id: string, _user: Fetcher<GatekeeperUserVerifier>): Promise<void> {
     throw new Error(
@@ -708,6 +846,24 @@ export class ZoomInfoGatekeeperImpl extends DurableObject<Env, ZoomInfoGatekeepe
   }
 
   async removeObserver(_id: string): Promise<void> {}
+
+  /**
+   * Checks the `user/<userId>` subresource every read reports (see ZoomInfoSessionImpl.#observe),
+   * failing the whole call for any other ID. No observer is allowed, not even one connected as the
+   * same ZoomInfo user: ZoomInfo data is private to the owner's connection, as addObserver() keeps.
+   */
+  async verifyObserverAccess(
+    _observers: { id: string; verifier: Fetcher<GatekeeperUserVerifier> }[],
+    subresources: string[],
+  ): Promise<{ allowedObserverIds: string[] }> {
+    for (const id of subresources) {
+      const { namespace, fragments } = parseSubresourceId(id);
+      if (namespace !== undefined || fragments.length !== 1 || fragments[0].name !== "user") {
+        throw new Error("Not a ZoomInfo user subresource ID.");
+      }
+    }
+    return { allowedObserverIds: [] };
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -866,9 +1022,6 @@ async function callZoomInfo<T>(account: DurableObjectStub<UserAccount>, fn: () =
 // outcome is small and gated behind a human approval, so this window is generous).
 const MAX_RETAINED_ENRICHMENTS = 100;
 
-// A cached value with the time it was fetched, for TTL expiry.
-type CachedValue<T> = { value: T; fetchedAt: number };
-
 // A submitted-but-not-yet-applied enrichment: enough to replay the ZoomInfo call on approval.
 type PendingEnrichment = {
   kind: EnrichmentKind;
@@ -878,11 +1031,13 @@ type PendingEnrichment = {
 };
 
 // The stored outcome once the user has decided (mirrors EnrichmentOutcome minus the "pending" state,
-// which is represented by the absence of a stored outcome while the request is still pending).
+// which is represented by the absence of a stored outcome while the request is still pending). An
+// outcome holding what ZoomInfo returned keeps the ZoomInfo user whose token got it; one stored
+// before outcomes kept their user has none, and is read as reads were then (see getEnrichmentResult).
 type StoredEnrichmentOutcome =
-  | { status: "ready"; result: unknown }
+  | { status: "ready"; result: unknown; userId?: string }
   | { status: "rejected" }
-  | { status: "failed"; message: string };
+  | { status: "failed"; message: string; userId?: string };
 
 class EnrichmentStore {
   #kv: DurableObjectStorage["kv"];
@@ -999,7 +1154,7 @@ async function performEnrichment(api: ZoomInfoApi, pending: PendingEnrichment): 
 class ZoomInfoSessionImpl extends RpcTarget implements ZoomInfoSession {
   #account: DurableObjectStub<UserAccount>;
   #approvalQueue: RpcStub<ApprovalQueue>;
-  #api: ZoomInfoApi;
+  #apiBaseUrl: string;
   #kv: DurableObjectStorage["kv"];
 
   constructor(
@@ -1011,7 +1166,7 @@ class ZoomInfoSessionImpl extends RpcTarget implements ZoomInfoSession {
     super();
     this.#account = account;
     this.#approvalQueue = approvalQueue;
-    this.#api = new ZoomInfoApi(() => account.getAccessToken(), apiBaseUrl);
+    this.#apiBaseUrl = apiBaseUrl;
     this.#kv = kv;
   }
 
@@ -1019,31 +1174,59 @@ class ZoomInfoSessionImpl extends RpcTarget implements ZoomInfoSession {
     this.#approvalQueue[Symbol.dispose]();
   }
 
-  // Run an API call, translating auth failures into a reconnect-prompting error.
-  #call<T>(fn: (api: ZoomInfoApi) => Promise<T>): Promise<T> {
-    return callZoomInfo(this.#account, () => fn(this.#api));
+  // Run an API call, translating auth failures into a reconnect-prompting error. Returns the
+  // ZoomInfo user the call's token acts for with its result, since the result is that user's data.
+  #call<T>(fn: (api: ZoomInfoApi) => Promise<T>): Promise<{ value: T; userId: string }> {
+    return callZoomInfo(this.#account, async () => {
+      const { accessToken, userId } = await this.#account.getAccessToken();
+      return { value: await fn(new ZoomInfoApi(async () => accessToken, this.#apiBaseUrl)), userId };
+    });
   }
 
-  #observe(title: string, description: string): Promise<void> {
-    return this.#approvalQueue.authorizeObservation({ title, description });
+  // Authorize a read that discloses data ZoomInfo returned to `userId`, reporting that user as its
+  // one subresource, `user/<userId>`. Every data-revealing read goes through here but an enrichment
+  // outcome stored before outcomes kept their user (see getEnrichmentResult). The user's ID is their
+  // ID token's `sub` (see readIdToken), so the ID names them however their name or email changes.
+  // verifyObserverAccess() lets no collaborator read it.
+  #observe(userId: string, title: string, description: string): Promise<void> {
+    return this.#approvalQueue.authorizeObservation({
+      title,
+      description,
+      subresources: [formatSubresourceId({ fragments: [{ name: "user", id: userId }] })],
+    });
   }
 
-  // Read a cached value if still fresh, else undefined. Cache lives in the GatekeeperImpl DO's KV,
-  // shared across this binding's sessions and scoped to this connected account.
-  #cacheGet<T>(key: string, ttlMs: number): T | undefined {
-    const hit = this.#kv.get<CachedValue<T>>(`cache:${key}`);
-    if (!hit || Date.now() - hit.fetchedAt >= ttlMs) return undefined;
-    return hit.value;
-  }
-
-  #cachePut<T>(key: string, value: T): void {
-    this.#kv.put<CachedValue<T>>(`cache:${key}`, { value, fetchedAt: Date.now() });
+  // Read a lookup through the cache, with the ZoomInfo user whose token fetched it. Partitioned by
+  // that user rather than the connection generation: a lookup is shaped by the user's entitlements,
+  // so a reconnect as the same user may keep serving it, while one as another user stops their
+  // entries matching. A hit was fetched as the user the connection acts for now, the partition.
+  async #cachedLookup<T>(key: string, fn: (api: ZoomInfoApi) => Promise<T>):
+      Promise<{ value: T; userId: string; fromCache: boolean }> {
+    let fromCache = true;
+    let loadedAs: string | undefined;
+    // Built per read, so `loadedAs` is this read's own. The cache reads the partition before the
+    // load and again before storing it, storing only if the two match. That second read answers
+    // unknown when the load's token acted for a user other than the one the connection acts for
+    // now, so such a load is never stored, even under a partition two reconnects brought back.
+    const lookups = new KvTtlCache(this.#kv, async () => {
+      const userId = await this.#account.getUserId();
+      return loadedAs === undefined || loadedAs === userId ? userId : undefined;
+    }, { name: "lookups" });
+    const { value, userId } = await lookups.cached(key, LOOKUP_CACHE_TTL_MS, async () => {
+      fromCache = false;
+      const loaded = await this.#call(fn);
+      loadedAs = loaded.userId;
+      return loaded;
+    });
+    return { value, userId, fromCache };
   }
 
   // Submit a paid enrichment for approval, disclosing the worst-case credit cost. Stores the request
   // so ZoomInfoGatekeeperImpl.applyAction() can replay it once approved, and returns a ticket the
   // Gadget passes to getEnrichmentResult(). No credits are spent until approval. `awaitDecision`
   // suspends the agent's turn until the user decides, so no result simulation is needed.
+  // `summary` opens the description's prose, so every agent value in it goes through `codeSpan`
+  // (`fieldList` for lists); the request itself is shown exactly in the fields.
   async #submitEnrichment(
     kind: EnrichmentKind,
     summary: string,
@@ -1054,18 +1237,8 @@ class ZoomInfoSessionImpl extends RpcTarget implements ZoomInfoSession {
     const store = new EnrichmentStore(this.#kv);
     const id = store.submit({ kind, summary, attributes, page });
     try {
-      await this.#approvalQueue.submitAction(id, {
-        title: `ZoomInfo: ${summary}`,
-        description:
-            `${summary}\n\n**Credit cost:** up to **${worstCaseCredits}** ZoomInfo bulk-data ` +
-            `credit${worstCaseCredits === 1 ? "" : "s"} (fewer if records are already under ` +
-            `management; none for no-match/error results). Charged only on approval.`,
-        // Spent credits can't be refunded, so there is no automatic revert.
-        implementsRevert: false,
-        // No simulation: suspend the agent until the user decides rather than letting it read back
-        // un-enriched state.
-        awaitDecision: true,
-      });
+      await this.#approvalQueue.submitAction(
+        id, enrichmentActionDescription(summary, attributes, worstCaseCredits, page));
     } catch (error) {
       store.removePending(id);
       throw error;
@@ -1077,25 +1250,21 @@ class ZoomInfoSessionImpl extends RpcTarget implements ZoomInfoSession {
   // Lookup
 
   async lookup(fieldName: LookupFieldName, filters?: LookupFilters): Promise<LookupValue[]> {
-    const cacheKey = `lookup:${fieldName}:${JSON.stringify(filters ?? {})}`;
-    let results = this.#cacheGet<LookupValue[]>(cacheKey, LOOKUP_CACHE_TTL_MS);
-    const fromCache = results !== undefined;
-    if (results === undefined) {
-      const query: QueryParams = clean({
-        "filter[category]": filters?.category,
-        "filter[parentCategory]": filters?.parentCategory,
-        "filter[subCategory]": filters?.subCategory,
-        "filter[vendor]": filters?.vendor,
-      });
-      const doc = await this.#call(api => api.get(`/data/v1/lookup/${encodeURIComponent(fieldName)}`, query));
-      results = asResources(doc).map(r => {
+    const query: QueryParams = clean({
+      "filter[category]": filters?.category,
+      "filter[parentCategory]": filters?.parentCategory,
+      "filter[subCategory]": filters?.subCategory,
+      "filter[vendor]": filters?.vendor,
+    });
+    const { value: results, userId, fromCache } = await this.#cachedLookup(
+      `lookup:${fieldName}:${JSON.stringify(filters ?? {})}`,
+      async api => asResources(await api.get(`/data/v1/lookup/${encodeURIComponent(fieldName)}`, query)).map(r => {
         const a = attrs(r);
         const { name, ...rest } = a;
         return { id: r.id ?? "", type: r.type ?? fieldName, name: str(name), attributes: rest } as LookupValue;
-      });
-      this.#cachePut(cacheKey, results);
-    }
+      }));
     await this.#observe(
+      userId,
       `Lookup ${fieldName}`,
       `Resolved ${results.length} value(s) for the \`${fieldName}\` taxonomy${fromCache ? " (cached)" : ""}.`,
     );
@@ -1103,13 +1272,11 @@ class ZoomInfoSessionImpl extends RpcTarget implements ZoomInfoSession {
   }
 
   async lookupEnrichFields(entity: EnrichEntity, fieldType: "input" | "output"): Promise<EnrichFieldInfo[]> {
-    const cacheKey = `lookupEnrich:${entity}:${fieldType}`;
-    let results = this.#cacheGet<EnrichFieldInfo[]>(cacheKey, LOOKUP_CACHE_TTL_MS);
-    const fromCache = results !== undefined;
-    if (results === undefined) {
-      const doc = await this.#call(api =>
-        api.get("/data/v1/lookup/enrich", { "filter[entity]": entity, "filter[fieldType]": fieldType }));
-      results = asResources(doc).map(r => {
+    const { value: results, userId, fromCache } = await this.#cachedLookup(
+      `lookupEnrich:${entity}:${fieldType}`,
+      async api => asResources(
+        await api.get("/data/v1/lookup/enrich", { "filter[entity]": entity, "filter[fieldType]": fieldType }),
+      ).map(r => {
         const a = attrs(r);
         return {
           fieldName: str(a.fieldName) ?? r.id ?? "",
@@ -1117,10 +1284,9 @@ class ZoomInfoSessionImpl extends RpcTarget implements ZoomInfoSession {
           fieldType: str(a.fieldType),
           accessGranted: bool(a.accessGranted),
         } satisfies EnrichFieldInfo;
-      });
-      this.#cachePut(cacheKey, results);
-    }
+      }));
     await this.#observe(
+      userId,
       `Lookup ${entity} enrich ${fieldType} fields`,
       `Returned ${results.length} ${fieldType} field(s) for ${entity} enrichment${fromCache ? " (cached)" : ""}.`,
     );
@@ -1132,10 +1298,11 @@ class ZoomInfoSessionImpl extends RpcTarget implements ZoomInfoSession {
 
   async searchCompanies(criteria: CompanySearchCriteria, page?: PageRequest): Promise<SearchPage<CompanyMatch>> {
     assertCompatibleLocation(criteria, "searchCompanies");
-    const doc = await this.#call(api =>
+    const { value: doc, userId } = await this.#call(api =>
       api.post("/data/v1/companies/search", "CompanySearch", clean({ ...criteria }), pageQuery(page)));
     const result = toSearchPage(doc, mapCompanyMatch, page);
     await this.#observe(
+      userId,
       "Search ZoomInfo companies",
       `Company search returned ${result.results.length} of ${result.totalResults} match(es).`,
     );
@@ -1150,7 +1317,7 @@ class ZoomInfoSessionImpl extends RpcTarget implements ZoomInfoSession {
     return this.#submitEnrichment(
       "companies",
       `Enrich ${inputs.length} compan${inputs.length === 1 ? "y" : "ies"} with fields: ` +
-        `${outputFields.join(", ") || "(none)"}`,
+        `${fieldList(outputFields)}`,
       { matchCompanyInput, outputFields },
       inputs.length,
     );
@@ -1163,7 +1330,8 @@ class ZoomInfoSessionImpl extends RpcTarget implements ZoomInfoSession {
     const matchCompanyInput = inputs.map(input => clean({ ...input, companyId: idValue(input.companyId) }));
     return this.#submitEnrichment(
       "corporateHierarchy",
-      `Enrich corporate hierarchy for ${inputs.length} compan${inputs.length === 1 ? "y" : "ies"}`,
+      `Enrich corporate hierarchy for ${inputs.length} compan${inputs.length === 1 ? "y" : "ies"}, ` +
+        `requesting fields: ${fieldList(outputFields)}`,
       { matchCompanyInput, outputFields },
       inputs.length,
     );
@@ -1172,7 +1340,7 @@ class ZoomInfoSessionImpl extends RpcTarget implements ZoomInfoSession {
   async enrichHashtags(companyId: string): Promise<EnrichmentTicket> {
     return this.#submitEnrichment(
       "hashtags",
-      `Fetch hashtags for company \`${companyId}\``,
+      `Fetch hashtags for company ${codeSpan(String(companyId))}`,
       clean({ companyId: idValue(companyId) }),
       1,
     );
@@ -1185,10 +1353,11 @@ class ZoomInfoSessionImpl extends RpcTarget implements ZoomInfoSession {
     const { company, ...contact } = criteria;
     assertCompatibleLocation(company, "searchContacts");
     const attributes = clean({ ...company, ...contact });
-    const doc = await this.#call(api =>
+    const { value: doc, userId } = await this.#call(api =>
       api.post("/data/v1/contacts/search", "ContactSearch", attributes, pageQuery(page)));
     const result = toSearchPage(doc, mapContactMatch, page);
     await this.#observe(
+      userId,
       "Search ZoomInfo contacts",
       `Contact search returned ${result.results.length} of ${result.totalResults} match(es).`,
     );
@@ -1208,8 +1377,8 @@ class ZoomInfoSessionImpl extends RpcTarget implements ZoomInfoSession {
     return this.#submitEnrichment(
       "contacts",
       `Enrich ${inputs.length} contact${inputs.length === 1 ? "" : "s"} with fields: ` +
-        `${outputFields.join(", ") || "(none)"}` +
-        `${requiredFields?.length ? `; required: ${requiredFields.join(", ")}` : ""}`,
+        `${fieldList(outputFields)}` +
+        `${requiredFields?.length ? `; required: ${fieldList(requiredFields)}` : ""}`,
       clean({ matchPersonInput, outputFields, requiredFields }),
       inputs.length,
     );
@@ -1223,10 +1392,11 @@ class ZoomInfoSessionImpl extends RpcTarget implements ZoomInfoSession {
     assertNoCompanyIdentity(company, "searchIntent", "enrichIntent");
     assertCompatibleLocation(company, "searchIntent");
     const attributes = clean({ ...company, ...intent });
-    const doc = await this.#call(api =>
+    const { value: doc, userId } = await this.#call(api =>
       api.post("/data/v1/intent/search", "IntentSearch", attributes, pageQuery(page)));
     const result = toSearchPage(doc, mapIntentSignal, page);
     await this.#observe(
+      userId,
       "Search ZoomInfo intent signals",
       `Intent search for topics [${criteria.topics.join(", ")}] returned ${result.results.length} ` +
         `of ${result.totalResults} signal(s).`,
@@ -1240,8 +1410,8 @@ class ZoomInfoSessionImpl extends RpcTarget implements ZoomInfoSession {
   ): Promise<EnrichmentTicket> {
     return this.#submitEnrichment(
       "intent",
-      `Fetch intent signals for company \`${criteria.companyId}\` across topics ` +
-        `[${criteria.topics.join(", ")}]`,
+      "Fetch intent signals for the company named in the request across topics " +
+        `${fieldList(criteria.topics)}`,
       clean({ ...criteria, companyId: idValue(criteria.companyId) }),
       1,
       page,
@@ -1256,10 +1426,11 @@ class ZoomInfoSessionImpl extends RpcTarget implements ZoomInfoSession {
     assertNoCompanyIdentity(company, "searchScoops", "enrichScoops");
     assertCompatibleLocation(company, "searchScoops");
     const attributes = clean({ ...contact, ...company, ...scoop });
-    const doc = await this.#call(api =>
+    const { value: doc, userId } = await this.#call(api =>
       api.post("/data/v1/scoops/search", "ScoopSearch", attributes, pageQuery(page)));
     const result = toSearchPage(doc, mapScoop, page);
     await this.#observe(
+      userId,
       "Search ZoomInfo scoops",
       `Scoop search returned ${result.results.length} of ${result.totalResults} scoop(s).`,
     );
@@ -1272,7 +1443,7 @@ class ZoomInfoSessionImpl extends RpcTarget implements ZoomInfoSession {
   ): Promise<EnrichmentTicket> {
     return this.#submitEnrichment(
       "scoops",
-      `Fetch scoops for company \`${criteria.companyId}\``,
+      "Fetch scoops for the company named in the request",
       clean({ ...criteria, companyId: idValue(criteria.companyId) }),
       1,
       page,
@@ -1283,10 +1454,11 @@ class ZoomInfoSessionImpl extends RpcTarget implements ZoomInfoSession {
   // News
 
   async searchNews(criteria: NewsSearchCriteria, page?: PageRequest): Promise<SearchPage<NewsArticle>> {
-    const doc = await this.#call(api =>
+    const { value: doc, userId } = await this.#call(api =>
       api.post("/data/v1/news/search", "NewsSearch", clean({ ...criteria }), pageQuery(page)));
     const result = toSearchPage(doc, mapNewsArticle, page);
     await this.#observe(
+      userId,
       "Search ZoomInfo news",
       `News search returned ${result.results.length} of ${result.totalResults} article(s).`,
     );
@@ -1299,7 +1471,7 @@ class ZoomInfoSessionImpl extends RpcTarget implements ZoomInfoSession {
   ): Promise<EnrichmentTicket> {
     return this.#submitEnrichment(
       "news",
-      `Fetch news articles for company \`${criteria.companyId}\``,
+      "Fetch news articles for the company named in the request",
       clean({ ...criteria, companyId: idValue(criteria.companyId) }),
       1,
       page,
@@ -1313,22 +1485,34 @@ class ZoomInfoSessionImpl extends RpcTarget implements ZoomInfoSession {
     const store = new EnrichmentStore(this.#kv);
     const stored = store.getResult(ticket.id);
     let outcome: EnrichmentOutcome;
-    if (stored) {
+    let userId: string | undefined;
+    if (stored?.status === "ready" || stored?.status === "failed") {
+      // What ZoomInfo returned is reported as the user whose token got it, whoever the connection
+      // acts for now. An outcome stored before outcomes kept their user names nobody.
+      userId = stored.userId;
       // The stored result payload is untyped (see StoredEnrichmentOutcome); its shape was produced
       // by performEnrichment for this ticket's kind, so we re-attach the kind discriminant to form a
       // correctly-shaped EnrichmentReady. This cast is the single trust boundary for that fact.
       outcome = stored.status === "ready"
         ? ({ status: "ready", kind: ticket.kind, result: stored.result } as EnrichmentOutcome)
-        : stored;
-    } else if (store.getPending(ticket.id)) {
-      outcome = { status: "pending" };
+        : { status: "failed", message: stored.message };
+    } else if (stored || store.getPending(ticket.id)) {
+      // A rejection or a pending request holds nothing ZoomInfo returned; it is the connection's.
+      userId = await this.#account.getUserId();
+      outcome = stored ?? { status: "pending" };
     } else {
       throw new Error(`Unknown ZoomInfo enrichment ticket: ${ticket.id}`);
     }
-    await this.#observe(
-      `Read ZoomInfo enrichment result #${ticket.id}`,
-      `Enrichment \`${ticket.kind}\` (${ticket.summary}): **${outcome.status}**.`,
-    );
+    const title = `Read ZoomInfo enrichment result #${ticket.id}`;
+    const description = `Enrichment \`${ticket.kind}\` (${ticket.summary}): **${outcome.status}**.`;
+    if (userId === undefined) {
+      // Read as it was when stored, reporting no subresources rather than inventing a user: the
+      // Workshop then checks nothing, and addObserver(), which refuses every observer, keeps it
+      // private.
+      await this.#approvalQueue.authorizeObservation({ title, description });
+    } else {
+      await this.#observe(userId, title, description);
+    }
     return outcome;
   }
 
@@ -1345,7 +1529,7 @@ class ZoomInfoSessionImpl extends RpcTarget implements ZoomInfoSession {
       "filter[sameEmployeeRange]": criteria.sameEmployeeRange,
       "page[size]": criteria.limit,
     });
-    const doc = await this.#call(api => api.get("/copilot/v1/companies/lookalikes", query));
+    const { value: doc, userId } = await this.#call(api => api.get("/copilot/v1/companies/lookalikes", query));
     const results = asResources(doc).map(r => {
       const a = attrs(r);
       return {
@@ -1359,7 +1543,7 @@ class ZoomInfoSessionImpl extends RpcTarget implements ZoomInfoSession {
         country: str(a.country),
       } satisfies CompanyLookalike;
     });
-    await this.#observe("Find similar ZoomInfo companies", `Returned ${results.length} lookalike compan(ies).`);
+    await this.#observe(userId, "Find similar ZoomInfo companies", `Returned ${results.length} lookalike compan(ies).`);
     return results;
   }
 
@@ -1369,7 +1553,7 @@ class ZoomInfoSessionImpl extends RpcTarget implements ZoomInfoSession {
       "filter[targetCompanyId]": idValue(criteria.targetCompanyId),
       "page[size]": criteria.limit,
     });
-    const doc = await this.#call(api => api.get("/copilot/v1/contacts/lookalikes", query));
+    const { value: doc, userId } = await this.#call(api => api.get("/copilot/v1/contacts/lookalikes", query));
     const results = asResources(doc).map(r => {
       const a = attrs(r);
       const meta = (r.meta ?? {}) as { referencePersonId?: unknown; referencePersonBrief?: unknown };
@@ -1382,7 +1566,7 @@ class ZoomInfoSessionImpl extends RpcTarget implements ZoomInfoSession {
         referencePersonBrief: str(meta.referencePersonBrief),
       } satisfies ContactLookalike;
     });
-    await this.#observe("Find ZoomInfo contact lookalikes", `Returned ${results.length} lookalike contact(s).`);
+    await this.#observe(userId, "Find ZoomInfo contact lookalikes", `Returned ${results.length} lookalike contact(s).`);
     return results;
   }
 
@@ -1392,7 +1576,7 @@ class ZoomInfoSessionImpl extends RpcTarget implements ZoomInfoSession {
       "filter[ziCompanyId]": idValue(criteria.companyId),
       "page[size]": criteria.limit,
     });
-    const doc = await this.#call(api => api.get("/copilot/v1/contacts/recommendations", query));
+    const { value: doc, userId } = await this.#call(api => api.get("/copilot/v1/contacts/recommendations", query));
     const results = asResources(doc).map(r => {
       const a = attrs(r);
       const meta = (r.meta ?? {}) as {
@@ -1410,6 +1594,7 @@ class ZoomInfoSessionImpl extends RpcTarget implements ZoomInfoSession {
       } satisfies ContactRecommendation;
     });
     await this.#observe(
+      userId,
       "Get ZoomInfo contact recommendations",
       `Returned ${results.length} recommended contact(s) for ${criteria.useCaseType} at company ` +
         `\`${criteria.companyId}\`.`,
@@ -1421,11 +1606,12 @@ class ZoomInfoSessionImpl extends RpcTarget implements ZoomInfoSession {
   // Account intelligence
 
   async getAccountSummary(companyId: string): Promise<AccountSummary> {
-    const doc = await this.#call(api =>
+    const { value: doc, userId } = await this.#call(api =>
       api.get(`/copilot/v1/companies/${encodeURIComponent(companyId)}/account-summary`));
     const resource = firstResource(doc);
     const markdown = str(attrs(resource ?? {}).markdown) ?? "";
     await this.#observe(
+      userId,
       "Get ZoomInfo account summary",
       `Retrieved the account summary for company \`${companyId}\` (${markdown.length} chars).`,
     );
@@ -1433,7 +1619,7 @@ class ZoomInfoSessionImpl extends RpcTarget implements ZoomInfoSession {
   }
 
   async askAccountSummary(companyId: string, question: string): Promise<string> {
-    const doc = await this.#call(api =>
+    const { value: doc, userId } = await this.#call(api =>
       api.post(
         `/copilot/v1/companies/${encodeURIComponent(companyId)}/account-summary/actions/ask`,
         "AccountSummaryQuestionRequest",
@@ -1441,6 +1627,7 @@ class ZoomInfoSessionImpl extends RpcTarget implements ZoomInfoSession {
       ));
     const answer = str(attrs(firstResource(doc) ?? {}).answer) ?? "";
     await this.#observe(
+      userId,
       "Ask ZoomInfo account summary",
       `Asked about company \`${companyId}\`: "${question}".`,
     );
@@ -1449,7 +1636,7 @@ class ZoomInfoSessionImpl extends RpcTarget implements ZoomInfoSession {
 
   async getCompanyInsights(criteria: CompanyInsightsCriteria): Promise<CompanyInsights[]> {
     const ziCompanyIds = criteria.companyIds.map(id => idValue(id));
-    const doc = await this.#call(api =>
+    const { value: doc, userId } = await this.#call(api =>
       api.post("/copilot/v1/companies/insights", "CompanyInsightsSearch",
         clean({ ziCompanyIds, signalTypes: criteria.signalTypes })));
     const results = asResources(doc).map(r => {
@@ -1468,6 +1655,7 @@ class ZoomInfoSessionImpl extends RpcTarget implements ZoomInfoSession {
     });
     const total = results.reduce((sum, c) => sum + c.insights.length, 0);
     await this.#observe(
+      userId,
       "Get ZoomInfo company insights",
       `Returned ${total} insight signal(s) across ${results.length} compan(ies).`,
     );
@@ -1478,7 +1666,7 @@ class ZoomInfoSessionImpl extends RpcTarget implements ZoomInfoSession {
   // Usage
 
   async getCreditUsage(): Promise<CreditUsage> {
-    const doc = await this.#call(api => api.get("/data/v1/users/usage"));
+    const { value: doc, userId } = await this.#call(api => api.get("/data/v1/users/usage"));
     const usageList = (attrs(firstResource(doc) ?? {}).usage ?? []) as Record<string, unknown>[];
     const usage: UsageLimit[] = usageList.map(u => ({
       limitType: str(u.limitType) ?? "",
@@ -1487,7 +1675,7 @@ class ZoomInfoSessionImpl extends RpcTarget implements ZoomInfoSession {
       currentUsage: num(u.currentUsage),
       usageRemaining: num(u.usageRemaining),
     }));
-    await this.#observe("Get ZoomInfo usage", `Retrieved ${usage.length} usage/limit counter(s).`);
+    await this.#observe(userId, "Get ZoomInfo usage", `Retrieved ${usage.length} usage/limit counter(s).`);
     return { usage };
   }
 }

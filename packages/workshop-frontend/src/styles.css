@@ -59,7 +59,8 @@
 
   /* Tooltip */
   --color-kumo-tip-shadow: #14111014;
-  --color-kumo-tip-stroke: transparent;
+  --color-kumo-arrow-edge: var(--color-kumo-line);
+  --color-kumo-arrow-stroke: transparent;
 
   /* Text color tokens — near-neutral greys (faint warm undertone, no brown) */
   --text-color-kumo-default: #1c1a18;
@@ -170,7 +171,8 @@
   --color-kumo-success-tint: oklch(0.25 0.06 150.069);
 
   --color-kumo-tip-shadow: #00000066;
-  --color-kumo-tip-stroke: oklch(0.34 0.022 285);
+  --color-kumo-arrow-edge: transparent;
+  --color-kumo-arrow-stroke: var(--color-kumo-line);
 
   --text-color-kumo-default: oklch(0.92 0.01 285);
   --text-color-kumo-default-hover: oklch(0.97 0.006 285);
@@ -292,6 +294,15 @@ body {
       translate: -50% -50% !important;
     }
   }
+
+  /* A dialog hosting a `visual-viewport-fixed` overlay (the share dialog's full-screen snapshot)
+     must not be translated: a translated ancestor confines `position: fixed` to itself. The
+     overlay covers the dialog meanwhile, so where the dialog sits is moot. After the media block,
+     whose bottom-sheet `translate` this must also override. */
+  body .dialog-hosts-fullscreen {
+    translate: none !important;
+    transform: none !important;
+  }
 }
 
 ::selection {
@@ -368,20 +379,6 @@ html {
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-kumo-fill) 65%, transparent);
 }
 
-.themed-prompt-card-shadow {
-  box-shadow:
-    inset 0 1px 0 color-mix(in srgb, var(--color-kumo-fill) 75%, transparent),
-    0 1px 2px rgba(20, 17, 16, 0.03),
-    0 10px 28px -16px rgba(20, 17, 16, 0.12);
-}
-
-.themed-prompt-card-shadow:focus-within {
-  box-shadow:
-    inset 0 1px 0 color-mix(in srgb, var(--color-kumo-fill) 85%, transparent),
-    0 1px 2px rgba(20, 17, 16, 0.04),
-    0 14px 34px -14px rgba(20, 17, 16, 0.16);
-}
-
 .themed-user-bubble-shadow {
   box-shadow:
     0 1px 1px rgba(82, 16, 0, 0.03),
@@ -427,20 +424,6 @@ html {
     color-mix(in srgb, var(--color-kumo-tint) 38%, transparent) 38%,
     transparent 70%
   );
-}
-
-[data-mode="dark"] .themed-prompt-card-shadow {
-  box-shadow:
-    inset 0 1px 0 color-mix(in srgb, var(--color-kumo-fill-hover) 42%, transparent),
-    0 1px 2px rgba(0, 0, 0, 0.24),
-    0 10px 28px -16px rgba(0, 0, 0, 0.45);
-}
-
-[data-mode="dark"] .themed-prompt-card-shadow:focus-within {
-  box-shadow:
-    inset 0 1px 0 color-mix(in srgb, var(--color-kumo-fill-hover) 52%, transparent),
-    0 1px 2px rgba(0, 0, 0, 0.28),
-    0 14px 34px -14px rgba(0, 0, 0, 0.55);
 }
 
 [data-mode="dark"] .themed-surface-inset {
@@ -492,13 +475,23 @@ html {
 /* Base UI positions an anchored popup by putting a `transform` on its positioner, the element that
    wraps the popup inside the portal. That transform makes the positioner a stacking context, so the
    z-index the popup carries only orders it against its own siblings and counts for nothing against
-   the page: a `z-[1]` sticky table header outranked a `z-[1100]` popover. Put the z-index where the
-   stacking context is.
+   the page: a `z-[1]` sticky table header outranked a `z-[1100]` popover, and a tooltip in a dialog
+   sat under the dialog. Put the z-index where the stacking context is.
 
    Matched on the popup Kumo puts inside, not on `[role="presentation"]` alone, which dialogs also
    use for their backdrop and viewport — raising those would bury a dialog under its own backdrop. */
-[data-base-ui-portal] > [role="presentation"]:has(> .kumo-popover-popup) {
+[data-base-ui-portal] > [role="presentation"]:has(> .kumo-popover-popup, > .kumo-tooltip-popup) {
   z-index: 1100;
+}
+
+/* While Report feedback captures the tab, its dialog and backdrop stay mounted but out of the
+   picture. Kumo renders the backdrop itself, so this is keyed on the attribute the dialog puts on
+   the portal that holds both. No transition: the backdrop transitions every property, which would
+   keep it in sight for the length of one. */
+[data-report-feedback-capturing],
+[data-report-feedback-capturing] * {
+  visibility: hidden !important;
+  transition: none !important;
 }
 
 /* Keep global notifications above dialogs, which use z-indexes up to 1200. */
@@ -896,4 +889,9 @@ html {
    Kumo's internal backdrop class names. */
 body:has([role="dialog"], [role="alertdialog"]) .app-header {
   z-index: 0;
+}
+
+/* Kumo applies Tooltip className to its trigger, so target this richer popup by its content. */
+.kumo-tooltip-popup:has([data-skill-tooltip]) {
+  border-radius: 10px;
 }

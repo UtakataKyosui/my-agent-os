@@ -1,0 +1,11 @@
+// Type-checks the Google gatekeeper tests separately so Worker-pool declarations stay out of the
+// production source check.
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "types": ["./worker-configuration.d.ts", "@cloudflare/vitest-plugin/types"]
+  },
+  "include": ["src", "__tests__"],
+  // The browser suites are type-checked by tsconfig.browser.json, with DOM types.
+  "exclude": ["dist", "node_modules", ".wrangler", "__tests__/browser"]
+}

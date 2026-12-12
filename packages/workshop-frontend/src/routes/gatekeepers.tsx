@@ -1,6 +1,6 @@
 import { logRpcFailure } from '../rpcErrors'
 import { createFileRoute } from '@tanstack/react-router'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useKumoToastManager } from '@cloudflare/kumo'
 import {
   MagnifyingGlass,
@@ -25,6 +25,9 @@ import { GatekeeperVendorInfo } from '@gadgets/workshop-shared/api'
 import { useDocumentTitle } from '../useDocumentTitle'
 import { useSiteName } from '../ServerConfigContext'
 import { AccountsSubscriberAdapter } from '../accountsSubscriber'
+import { openConnectWindow } from '../connectHandoff'
+import { AuthPopupCancelledError } from '../features/native-app/authPopup'
+import { nativeApp } from '../features/native-app/nativeApp'
 
 export const Route = createFileRoute('/gatekeepers')({
   component: ConnectorsPage,
@@ -87,6 +90,7 @@ interface ConnectorCardProps {
   onReconnect?: () => void
   reconnectBusy?: boolean
   view?: 'grid' | 'list'
+  cardRef?: (node: HTMLDivElement | null) => void
 }
 
 function ConnectorCard({
@@ -102,6 +106,7 @@ function ConnectorCard({
   onReconnect,
   reconnectBusy = false,
   view = 'grid',
+  cardRef,
 }: ConnectorCardProps) {
   const handleKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
     if (event.currentTarget !== event.target) return
@@ -163,6 +168,7 @@ function ConnectorCard({
   if (view === 'list') {
     return (
       <div
+        ref={cardRef}
         role="button"
         tabIndex={0}
         onClick={onClick}
@@ -199,6 +205,7 @@ function ConnectorCard({
 
   return (
     <div
+      ref={cardRef}
       role="button"
       tabIndex={0}
       onClick={onClick}
@@ -236,15 +243,31 @@ function ConnectorCard({
   )
 }
 
-function SectionEyebrow({ label, count }: { label: string; count?: number }) {
+function SectionEyebrow({
+  label,
+  count,
+  tone = 'default',
+}: {
+  label: string
+  count?: number
+  tone?: 'default' | 'danger'
+}) {
   return (
     <div className="mb-3.5 flex items-center gap-3 px-1">
-      <h2 className="m-0 text-[11px] leading-4 font-semibold uppercase tracking-[0.9px] text-kumo-subtle">
+      <h2
+        className={`m-0 text-[11px] leading-4 font-semibold uppercase tracking-[0.9px] ${
+          tone === 'danger' ? 'text-kumo-danger' : 'text-kumo-subtle'
+        }`}
+      >
         {label}
       </h2>
       <div className="h-px flex-1 bg-kumo-line" />
       {typeof count === 'number' && (
-        <span className="text-[11px] leading-4 font-semibold tracking-[-0.1px] text-kumo-inactive">
+        <span
+          className={`text-[11px] leading-4 font-semibold tracking-[-0.1px] ${
+            tone === 'danger' ? 'text-kumo-danger' : 'text-kumo-inactive'
+          }`}
+        >
           {count}
         </span>
       )}
@@ -465,10 +488,20 @@ function ConnectorsPage() {
 
   const [modalTarget, setModalTarget] = useState<ModalTarget>(null)
   const [connecting, setConnecting] = useState(false)
+  const [canCancelConnect, setCanCancelConnect] = useState(false)
+  const connectCancellation = useRef<AbortController | null>(null)
+  const [canCancelReconnect, setCanCancelReconnect] = useState(false)
+  const reconnectCancellation = useRef<AbortController | null>(null)
+  const accountCardRefs = useRef(new Map<number, HTMLDivElement>())
   const [disconnecting, setDisconnecting] = useState(false)
 
   const [reconnectingAccountId, setReconnectingAccountId] = useState<number | null>(null)
-  const [ensuringResourceUrlPatterns, setEnsuringResourceUrlPatterns] = useState<string[]>([])
+  const [ensuringResourceTypeIds, setEnsuringResourceTypeIds] = useState<string[]>([])
+
+  useEffect(() => () => {
+    connectCancellation.current?.abort()
+    reconnectCancellation.current?.abort()
+  }, [])
 
   useEffect(() => {
     localStorage.setItem('gatekeepers-view', view)
@@ -559,13 +592,25 @@ function ConnectorsPage() {
   }
 
   const handleCloseModal = () => {
+    const closingAccountId = modalTarget?.kind === 'manage' ? modalTarget.accountId : null
+    const focusWasInDialog = Boolean(document.activeElement?.closest('[role="dialog"]'))
     setModalTarget(null)
-    setEnsuringResourceUrlPatterns([])
+    setEnsuringResourceTypeIds([])
+    if (closingAccountId !== null && focusWasInDialog) {
+      // If the account moved between "Needs reconnection" and "Connected" while Manage was open,
+      // the card that opened the dialog unmounted (and Kumo may hand focus to an older trigger);
+      // restore focus directly to the closing account's current card node.
+      requestAnimationFrame(() => {
+        accountCardRefs.current.get(closingAccountId)?.focus()
+      })
+    }
   }
 
-  const handleConfirmConnect = async (resourceUrlPatterns?: string[]) => {
+  const handleConfirmConnect = async (resourceTypeIds?: string[]) => {
     if (!modalTarget || modalTarget.kind !== 'connect') return
     const vendorId = modalTarget.vendorId
+    const cancellation = new AbortController()
+    connectCancellation.current = cancellation
     setConnecting(true)
     try {
       if (isTargetAmbient) {
@@ -576,37 +621,40 @@ function ConnectorsPage() {
         // If the gatekeeper provides a management UI, its nav entry should appear without a reload.
         refreshGatekeeperApps(authenticatedApi)
       } else {
-        const { url } = await authenticatedApi.connectAccount(vendorId, resourceUrlPatterns)
-        window.open(url, '_blank', 'noopener,noreferrer')
+        const flow = await authenticatedApi.connectAccount(vendorId, resourceTypeIds)
+        setCanCancelConnect(!!nativeApp()?.authentication)
+        await openConnectWindow(flow, authenticatedApi, cancellation.signal)
       }
       handleCloseModal()
     } catch (err) {
+      if (err instanceof AuthPopupCancelledError) return
       console.error('Failed to connect account:', err)
-      toasts.add({ title: 'Failed to start connection', variant: 'error' })
+      toasts.add({ title: err instanceof Error ? err.message : 'Could not complete connection', variant: 'error' })
     } finally {
+      connectCancellation.current = null
+      setCanCancelConnect(false)
       setConnecting(false)
     }
   }
 
-  const handleEnsureResources = async (resourceUrlPatterns: string[]) => {
+  const handleEnsureResources = async (resourceTypeIds: string[]) => {
     if (!modalTarget || modalTarget.kind !== 'manage') return
-    setEnsuringResourceUrlPatterns((prev) => [...new Set([...prev, ...resourceUrlPatterns])])
+    setEnsuringResourceTypeIds((prev) => [...new Set([...prev, ...resourceTypeIds])])
     try {
-      const result = await authenticatedApi.ensureAccountResources(
+      const flow = await authenticatedApi.ensureAccountResources(
         modalTarget.accountId,
-        resourceUrlPatterns,
+        resourceTypeIds,
       )
-      if (result.url) {
-        window.open(result.url, '_blank', 'noopener,noreferrer')
-      }
-      // On success the new grant arrives via subscribeConnectedAccounts(); the toggle reflects it
-      // once `grantedResourceUrlPatterns` updates.
+      if (flow) await openConnectWindow(flow, authenticatedApi)
+      // After ticket redemption the new grant arrives via subscribeConnectedAccounts(),
+      // and the toggle reflects it once `grantedResourceUrlPatterns` updates.
     } catch (err) {
+      if (err instanceof AuthPopupCancelledError) return
       console.error('Failed to expand account access:', err)
-      toasts.add({ title: 'Failed to request additional access', variant: 'error' })
+      toasts.add({ title: err instanceof Error ? err.message : 'Failed to request additional access', variant: 'error' })
     } finally {
-      setEnsuringResourceUrlPatterns((prev) =>
-        prev.filter((p) => !resourceUrlPatterns.includes(p)),
+      setEnsuringResourceTypeIds((prev) =>
+        prev.filter((p) => !resourceTypeIds.includes(p)),
       )
     }
   }
@@ -631,15 +679,26 @@ function ConnectorsPage() {
   }
 
   const handleReconnect = async (accountId: number) => {
+    reconnectCancellation.current?.abort()
+    const cancellation = new AbortController()
+    reconnectCancellation.current = cancellation
+    setCanCancelReconnect(false)
     setReconnectingAccountId(accountId)
     try {
-      const { url } = await authenticatedApi.reconnectAccount(accountId)
-      window.open(url, '_blank', 'noopener,noreferrer')
+      const flow = await authenticatedApi.reconnectAccount(accountId)
+      if (reconnectCancellation.current !== cancellation) return
+      setCanCancelReconnect(!!nativeApp()?.authentication)
+      await openConnectWindow(flow, authenticatedApi, cancellation.signal)
     } catch (err) {
+      if (err instanceof AuthPopupCancelledError) return
       console.error('Failed to reconnect account:', err)
-      toasts.add({ title: 'Failed to reconnect account', variant: 'error' })
+      toasts.add({ title: err instanceof Error ? err.message : 'Failed to reconnect account', variant: 'error' })
     } finally {
-      setReconnectingAccountId(null)
+      if (reconnectCancellation.current === cancellation) {
+        reconnectCancellation.current = null
+        setCanCancelReconnect(false)
+        setReconnectingAccountId(null)
+      }
     }
   }
 
@@ -665,11 +724,14 @@ function ConnectorsPage() {
 
   // Connectable vendors = OAuth/resource gatekeepers plus opt-in ambient ones, rendered identically.
   // An ambient vendor is recognized by `description.autoProvisionsAccount`, which routes the connect
-  // action to a direct (no-OAuth) add instead.
+  // action to a direct (no-OAuth) add instead. An ambient vendor with a resource of its own (a Linux
+  // Container's creatable instances, say) is also among `vendors`; `addable` alone decides whether
+  // it's offered, since it lists one just when adding it would mint an account, but carries no
+  // resources, so the card takes them from the `vendors` entry for search and the Add dialog.
   const availableVendors = useMemo<VendorEntry[]>(
     () => [
-      ...vendors,
-      ...addable,
+      ...vendors.filter((v) => !v.description.autoProvisionsAccount),
+      ...addable.map((a) => vendors.find((v) => v.id === a.id) ?? a),
     ],
     [vendors, addable],
   )
@@ -694,16 +756,58 @@ function ConnectorsPage() {
     modalTarget?.kind === 'connect'
       ? availableVendors.find((v) => v.id === modalTarget.vendorId)
       : activeAccount
-      ? availableVendors.find((v) => v.id === activeAccount.vendorId) ?? {
+      // `vendors`, not `availableVendors`: an added ambient vendor is in neither half of the latter.
+      ? vendors.find((v) => v.id === activeAccount.vendorId) ?? {
           id: activeAccount.vendorId,
           description: activeAccount.vendorDescription,
           supportedResources: activeAccount.supportedResources,
         }
       : undefined
 
-  // True when the connect modal targets an ambient gatekeeper (added directly, no OAuth flow).
-  const isTargetAmbient =
-    modalTarget?.kind === 'connect' && !!activeVendor?.description.autoProvisionsAccount
+  // True when the active vendor is an ambient gatekeeper (no OAuth flow, so no reconnect).
+  const isTargetAmbient = !!activeVendor?.description.autoProvisionsAccount
+  const activeReconnecting = activeAccount !== undefined && reconnectingAccountId === activeAccount.id
+
+  const expiredAccounts = filteredAccounts.filter((account) => !account.credentialsValid)
+  const connectedAccounts = filteredAccounts.filter((account) => account.credentialsValid)
+  const renderAccountCard = (account: AccountEntry) => {
+    const displayName =
+      account.accountDescription.displayName ??
+      account.accountDescription.uniqueName ??
+      'Connected'
+    const tagline = account.vendorDescription.tagline
+    return (
+      <ConnectorCard
+        key={account.id}
+        logoUrl={account.vendorDescription.logo?.url}
+        color={account.vendorDescription.color}
+        fallback={account.vendorDescription.displayName}
+        name={account.vendorDescription.displayName}
+        metaLine={
+          account.credentialsValid ? (
+            <span className="truncate">{displayName}</span>
+          ) : (
+            <span className="flex min-w-0 flex-col gap-0.5">
+              <span className="truncate">{displayName}</span>
+              <span className="font-medium text-kumo-danger">
+                Credentials expired
+              </span>
+            </span>
+          )
+        }
+        tagline={tagline}
+        state={account.credentialsValid ? 'connected' : 'expired'}
+        onClick={() => handleOpenManage(account.id)}
+        onReconnect={() => handleReconnect(account.id)}
+        reconnectBusy={reconnectingAccountId === account.id}
+        view={view}
+        cardRef={(node) => {
+          if (node) accountCardRefs.current.set(account.id, node)
+          else accountCardRefs.current.delete(account.id)
+        }}
+      />
+    )
+  }
 
   const sectionGridClass =
     view === 'list' ? 'flex flex-col gap-0.5' : 'grid gap-3 sm:grid-cols-2'
@@ -764,43 +868,24 @@ function ConnectorsPage() {
           </div>
         )}
 
-        {filteredAccounts.length > 0 && (
+        {expiredAccounts.length > 0 && (
           <section className="mb-10">
-            <SectionEyebrow label="Connected" count={filteredAccounts.length} />
+            <SectionEyebrow
+              label="Needs reconnection"
+              count={expiredAccounts.length}
+              tone="danger"
+            />
             <div className={sectionGridClass}>
-              {filteredAccounts.map((account) => {
-                const displayName =
-                  account.accountDescription.displayName ??
-                  account.accountDescription.uniqueName ??
-                  'Connected'
-                const tagline = account.vendorDescription.tagline
-                return (
-                  <ConnectorCard
-                    key={account.id}
-                    logoUrl={account.vendorDescription.logo?.url}
-                    color={account.vendorDescription.color}
-                    fallback={account.vendorDescription.displayName}
-                    name={account.vendorDescription.displayName}
-                    metaLine={
-                      <span
-                        className={`truncate ${
-                          account.credentialsValid ? '' : 'text-kumo-danger'
-                        }`}
-                      >
-                        {account.credentialsValid
-                          ? displayName
-                          : 'Credentials expired'}
-                      </span>
-                    }
-                    tagline={tagline}
-                    state={account.credentialsValid ? 'connected' : 'expired'}
-                    onClick={() => handleOpenManage(account.id)}
-                    onReconnect={() => handleReconnect(account.id)}
-                    reconnectBusy={reconnectingAccountId === account.id}
-                    view={view}
-                  />
-                )
-              })}
+              {expiredAccounts.map(renderAccountCard)}
+            </div>
+          </section>
+        )}
+
+        {connectedAccounts.length > 0 && (
+          <section className="mb-10">
+            <SectionEyebrow label="Connected" count={connectedAccounts.length} />
+            <div className={sectionGridClass}>
+              {connectedAccounts.map(renderAccountCard)}
             </div>
           </section>
         )}
@@ -861,16 +946,21 @@ function ConnectorsPage() {
           color={activeVendor.description.color}
           autoProvisions={isTargetAmbient}
           connecting={connecting}
+          onCancelConnect={canCancelConnect ? () => connectCancellation.current?.abort() : undefined}
           onConfirm={handleConfirmConnect}
           accountDescription={activeAccount?.accountDescription}
           credentialsValid={activeAccount?.credentialsValid}
+          reconnecting={activeReconnecting}
+          onReconnect={activeAccount !== undefined ? () => handleReconnect(activeAccount.id) : undefined}
+          onCancelReconnect={canCancelReconnect && activeReconnecting ? () => reconnectCancellation.current?.abort() : undefined}
+          grantedResourceTypeIds={activeAccount?.accountDescription.grantedResourceTypeIds}
           grantedResourceUrlPatterns={activeAccount?.accountDescription.grantedResourceUrlPatterns}
           onEnsureResources={handleEnsureResources}
-          ensuringResourceUrlPatterns={ensuringResourceUrlPatterns}
+          ensuringResourceTypeIds={ensuringResourceTypeIds}
           disconnecting={disconnecting}
           onDisconnect={handleDisconnect}
           onOpenChange={(open) => {
-            if (!open && !connecting && !disconnecting) handleCloseModal()
+            if (!open && !connecting && !disconnecting && !activeReconnecting) handleCloseModal()
           }}
         />
       )}

@@ -11,27 +11,67 @@ import type {
   PersonAvailability,
 } from "./calendar-types";
 import { AccessTokenProvider, fetchWithAuthRetry } from "./auth-retry";
+import { googleErrorReasonFromText } from "./drive-api";
 
 const CALENDAR_API_BASE = "https://www.googleapis.com/calendar/v3";
 
 const MAX_LIST_EVENTS = 2500;
 
-export type GoogleCalendarListOptions = {
-  maxResults?: number;
-};
+/** Most calendars Google answers in one free/busy query. */
+export const MAX_FREE_BUSY_CALENDARS = 50;
+
+/**
+ * How the ID of Google's Birthdays calendar ends. Every account has it under the same ID but fills it
+ * with its own contacts, so nobody else's access to it says anything about this account's.
+ */
+export const CONTACTS_CALENDAR_SUFFIX = "#contacts@group.v.calendar.google.com";
+
+// Google's calendar roles split "can read the calendar", "can edit it" and "can see private event
+// details": `reader` and `writerWithoutPrivateAccess` see private events only as busy blocks, and
+// only the latter edits. The predicates below are the only places those distinctions are encoded,
+// so keep them together.
+
+type CalendarRole = Pick<GoogleCalendarInfo, "accessRole">;
+
+/**
+ * Whether the connected account can read the calendar's events. This is the bar for choosing a
+ * calendar to connect, in the picker and when checking a suggested calendar, and for observing
+ * what every reader sees: the calendar's metadata, events' times, and the details of events
+ * Google shows every reader (see EventSharing).
+ */
+export function hasCalendarReadRole(calendar: CalendarRole): boolean {
+  return calendar.accessRole === "reader" || hasCalendarWriteRole(calendar);
+}
+
+/** Whether the connected account can create and edit events on the calendar. */
+export function hasCalendarWriteRole(calendar: CalendarRole): boolean {
+  return calendar.accessRole === "writerWithoutPrivateAccess" || hasCalendarPrivateAccessRole(calendar);
+}
+
+/**
+ * Whether the account also sees private event details. A collaborator observing any other detail
+ * a read showed must hold one too.
+ */
+export function hasCalendarPrivateAccessRole(calendar: CalendarRole): boolean {
+  return calendar.accessRole === "owner" || calendar.accessRole === "writer";
+}
+
+// The weakest role the picker offers. Must agree with `hasCalendarReadRole`.
+const CALENDAR_PICKER_MIN_ACCESS_ROLE = "reader";
 
 // Rank calendars so the ones the user is most likely to pick appear first
 const CALENDAR_ACCESS_ROLE_RANK: Record<string, number> = {
   owner: 0,
   writer: 1,
-  reader: 2,
-  freeBusyReader: 3,
-  none: 4,
+  writerWithoutPrivateAccess: 2,
+  reader: 3,
+  freeBusyReader: 4,
+  none: 5,
 };
 
 export function calendarPickerRank(calendar: GoogleCalendarInfo): number {
   if (calendar.primary) return -1;
-  return CALENDAR_ACCESS_ROLE_RANK[calendar.accessRole ?? ""] ?? 5;
+  return CALENDAR_ACCESS_ROLE_RANK[calendar.accessRole ?? ""] ?? 6;
 }
 
 type GoogleCalendarTime = {
@@ -53,7 +93,62 @@ type GoogleCalendarEvent = {
   htmlLink?: string;
   transparency?: "opaque" | "transparent";
   visibility?: "default" | "public" | "private" | "confidential";
+  colorId?: string | null;
+  eventLabelId?: string;
   recurringEventId?: string;
+  eventType?: string;
+  attendeesOmitted?: boolean;
+  organizer?: { self?: boolean };
+  guestsCanSeeOtherGuests?: boolean;
+  etag?: string;
+};
+
+/**
+ * What every reader of a calendar is sure to see of an event as the connected account was shown it:
+ * `busy` for a private event's time, as Google showed it to a role without private access;
+ * `readers` for an event Google shows every reader for as long as it stays shared with them (see
+ * sharedWithReaders), even an untitled one, which Google hides from readers once it is private
+ * and marked free; `owner` for the details of an event Gmail added, which Google by default ("Only
+ * me") shows only the calendar's owner, and the API doesn't say when; `private` for anything else,
+ * a private event's details or a guest list its organizer hid.
+ */
+export type EventSharing = "busy" | "readers" | "owner" | "private";
+
+/**
+ * Whether Google shows every reader of the calendar the event's details, its guests included:
+ * those of a private event (or, in Google's older word, a confidential one) only to roles with
+ * private access and its guests, a guest list its organizer hid only to them, and an event Gmail
+ * added (a reservation, say) to no reader beyond its name and time, and often to nobody but the
+ * calendar's owner.
+ */
+function sharedWithReaders(
+    event: Pick<GoogleCalendarEvent, "visibility" | "guestsCanSeeOtherGuests" | "eventType">): boolean {
+  return event.visibility !== "private" && event.visibility !== "confidential" &&
+    event.guestsCanSeeOtherGuests !== false && event.eventType !== "fromGmail";
+}
+
+/** What the event shows every reader, as `role` was shown it. */
+function eventSharing(event: GoogleCalendarEvent, role: CalendarRole, includeDescriptions?: boolean): EventSharing {
+  if (sharedWithReaders(event)) return "readers";
+  let details = event.summary || event.location || event.attendees?.length ||
+    (includeDescriptions && event.description);
+  if (details && event.eventType === "fromGmail") return "owner";
+  return !details && hasCalendarReadRole(role) && !hasCalendarPrivateAccessRole(role) ? "busy" : "private";
+}
+
+/**
+ * An event as one read reports it, with the fields that decide whether changing it reaches anyone
+ * but the bound calendar: who organizes it, whether Google left attendees out of the list, and its
+ * type (an out-of-office event can decline invitations on the user's behalf). The agent-facing
+ * `CalendarEvent` omits them. `etag` identifies this version of the event, so a write can be made
+ * conditional on nothing having changed since.
+ */
+export type LiveCalendarEvent = CalendarEvent & {
+  eventType?: string;
+  eventLabelId?: string;
+  attendeesOmitted?: boolean;
+  organizer?: { self?: boolean };
+  etag?: string;
 };
 
 export function encodeCalendarId(calendarId: string): string {
@@ -97,6 +192,7 @@ export function calendarEventFromGoogle(
     ...(event.htmlLink ? { htmlLink: event.htmlLink } : {}),
     ...(event.transparency ? { transparency: event.transparency } : {}),
     ...(event.visibility ? { visibility: event.visibility } : {}),
+    ...(event.colorId ? { colorId: event.colorId } : {}),
     ...(event.recurringEventId ? { recurringEventId: event.recurringEventId } : {}),
     ...(opts?.pending ? { pending: true } : {}),
   };
@@ -115,6 +211,7 @@ export function googleEventFromDraft(event: CalendarEventDraft): Partial<GoogleC
     ...(event.attendees ? { attendees: event.attendees } : {}),
     ...(event.transparency ? { transparency: event.transparency } : {}),
     ...(event.visibility ? { visibility: event.visibility } : {}),
+    ...(event.colorId ? { colorId: event.colorId } : {}),
     ...(event.reminders ? {
       reminders: { useDefault: false, overrides: event.reminders },
     } : {}),
@@ -135,6 +232,7 @@ export function eventPatchToGoogle(patch: CalendarEventPatch): Partial<GoogleCal
   if (patch.attendees !== undefined) body.attendees = patch.attendees;
   if (patch.transparency !== undefined) body.transparency = patch.transparency;
   if (patch.visibility !== undefined) body.visibility = patch.visibility;
+  if (patch.colorId !== undefined) body.colorId = patch.colorId;
   return body;
 }
 
@@ -167,6 +265,13 @@ export function validateCalendarTimeWindow(timeMin: Date, timeMax: Date, maxDays
   }
 }
 
+/** An HTTP failure from the Google Calendar API, carrying only its status and Google's reason. */
+export class GoogleCalendarApiError extends Error {
+  constructor(readonly status: number, readonly reason?: string) {
+    super(`Google Calendar API request failed: ${status}${reason ? ` (${reason})` : ""}`);
+  }
+}
+
 export class GoogleCalendarApi {
   constructor(private getAccessToken: AccessTokenProvider) {}
 
@@ -185,24 +290,29 @@ export class GoogleCalendarApi {
     }, this.getAccessToken);
 
     if (!response.ok) {
-      let text = await response.text();
-      throw new Error(`Google Calendar API request failed: ${response.status} ${text}`);
+      throw new GoogleCalendarApiError(response.status, googleErrorReasonFromText(await response.text()));
     }
 
     if (response.status === 204) return undefined as T;
-    return await response.json<T>();
+    // Without the parser's error, which quotes the body (an event's or calendar's text).
+    try {
+      return await response.json<T>();
+    } catch {
+      throw new Error("Google Calendar's response was not valid JSON.");
+    }
   }
 
-  async listCalendars(opts: GoogleCalendarListOptions = {}): Promise<GoogleCalendarInfo[]> {
-    let cap = opts.maxResults ?? 250;
+  /** Every calendar on the account's list it can read, editable ones first. */
+  async listCalendars(): Promise<GoogleCalendarInfo[]> {
     let calendars: GoogleCalendarInfo[] = [];
     let pageToken: string | undefined;
 
     do {
       let params = new URLSearchParams({
         maxResults: "250",
-        // Only surface calendars the user can edit.
-        minAccessRole: "writer",
+        // Only surface calendars the user can read. Google filters on its role ordering, so a
+        // free/busy-only calendar is left out.
+        minAccessRole: CALENDAR_PICKER_MIN_ACCESS_ROLE,
         fields: "items(id,summary,description,timeZone,accessRole,primary),nextPageToken",
       });
       if (pageToken) params.set("pageToken", pageToken);
@@ -211,19 +321,29 @@ export class GoogleCalendarApi {
         `/users/me/calendarList?${params}`);
       calendars.push(...(body.items ?? []));
       pageToken = body.nextPageToken;
-    } while (pageToken && calendars.length < cap);
+    } while (pageToken);
 
-    return calendars
-      .toSorted((a, b) =>
-        calendarPickerRank(a) - calendarPickerRank(b) ||
-        (a.summary ?? a.id).localeCompare(b.summary ?? b.id))
-      .slice(0, cap);
+    return calendars.toSorted((a, b) =>
+      calendarPickerRank(a) - calendarPickerRank(b) ||
+      (a.summary ?? a.id).localeCompare(b.summary ?? b.id));
   }
 
-  async getCalendar(calendarId: string): Promise<GoogleCalendarInfo> {
-    let cal = await this.#fetch<GoogleCalendarInfo>(
-      `/users/me/calendarList/${encodeCalendarId(calendarId)}`,
-    );
+  /**
+   * The calendar as the connected account sees it: its entry on the account's list or, for one
+   * shared with the account but not on its list (a colleague's, say) and unless `listedOnly`, what
+   * listing its events says of it, which never marks it `primary`. Throws a 404 when the account
+   * can't open it.
+   */
+  async getCalendar(calendarId: string, {listedOnly = false} = {}): Promise<GoogleCalendarInfo> {
+    let id = encodeCalendarId(calendarId);
+    let cal = await this.#fetch<GoogleCalendarInfo>(`/users/me/calendarList/${id}`).catch(async error => {
+      if (listedOnly || !(error instanceof GoogleCalendarApiError && error.status === 404)) throw error;
+      return {
+        id: calendarId,
+        ...await this.#fetch<Omit<GoogleCalendarInfo, "id">>(
+          `/calendars/${id}/events?maxResults=1&fields=summary,description,timeZone,accessRole`),
+      };
+    });
     return {
       id: cal.id,
       summary: cal.summary ?? cal.id,
@@ -234,9 +354,30 @@ export class GoogleCalendarApi {
     };
   }
 
-  /** Lists all events in the window, paginating fully. */
-  async listEvents(calendarId: string, opts: CalendarListEventsOptions): Promise<CalendarEvent[]> {
+  /**
+   * The calendar as getCalendar() reads it, or undefined when the account can't open it (404). Any
+   * other failure is rethrown, so a transient error is not mistaken for missing access.
+   */
+  async findCalendar(calendarId: string, opts?: {listedOnly?: boolean}): Promise<GoogleCalendarInfo | undefined> {
+    return this.getCalendar(calendarId, opts).catch(error => {
+      if (error instanceof GoogleCalendarApiError && error.status === 404) return undefined;
+      throw error;
+    });
+  }
+
+  /** Whether the connected account's role on the calendar `allows`: false when it can't open it. */
+  async hasCalendarRole(
+      calendarId: string, allows: (calendar: GoogleCalendarInfo) => boolean,
+      opts?: {listedOnly?: boolean}): Promise<boolean> {
+    let calendar = await this.findCalendar(calendarId, opts);
+    return calendar !== undefined && allows(calendar);
+  }
+
+  /** Lists all events in the window, paginating fully, with what every reader sees of each. */
+  async listEvents(calendarId: string, opts: CalendarListEventsOptions)
+      : Promise<{events: CalendarEvent[], sharing: Map<string, EventSharing>}> {
     let events: CalendarEvent[] = [];
+    let sharing = new Map<string, EventSharing>();
     let pageToken: string | undefined;
 
     do {
@@ -249,7 +390,7 @@ export class GoogleCalendarApi {
       });
       if (pageToken) params.set("pageToken", pageToken);
 
-      let body = await this.#fetch<{items?: GoogleCalendarEvent[]; nextPageToken?: string}>(
+      let body = await this.#fetch<{items?: GoogleCalendarEvent[]; nextPageToken?: string} & CalendarRole>(
         `/calendars/${encodeCalendarId(calendarId)}/events?${params}`);
       let items = body.items ?? [];
       if (events.length + items.length > MAX_LIST_EVENTS) {
@@ -260,11 +401,12 @@ export class GoogleCalendarApi {
         events.push(calendarEventFromGoogle(event, {
           includeDescriptions: opts.includeDescriptions,
         }));
+        sharing.set(event.id, eventSharing(event, body, opts.includeDescriptions));
       }
       pageToken = body.nextPageToken;
     } while (pageToken);
 
-    return events;
+    return {events, sharing};
   }
 
   async freeBusy(opts: {
@@ -273,6 +415,9 @@ export class GoogleCalendarApi {
     timeMax: Date;
     timeZone?: string;
   }): Promise<PersonAvailability[]> {
+    if (opts.people.length > MAX_FREE_BUSY_CALENDARS) {
+      throw new Error(`At most ${MAX_FREE_BUSY_CALENDARS} people/calendars can be checked at once.`);
+    }
     let body = await this.#fetch<{
       calendars?: Record<string, { busy?: { start: string; end: string }[]; errors?: {reason?: string; domain?: string}[] }>;
     }>("/freeBusy", {
@@ -302,19 +447,25 @@ export class GoogleCalendarApi {
     });
   }
 
-  async hasFreeBusyAccess(calendarId: string): Promise<boolean> {
+  /**
+   * Whether the connected account can see each calendar's free/busy information, in order: false
+   * where Google reports the calendar `notFound`, and a throw for any other error it reports for
+   * one. Takes at most MAX_FREE_BUSY_CALENDARS calendars, as every free/busy query does.
+   */
+  async hasFreeBusyAccess(calendarIds: readonly string[]): Promise<boolean[]> {
     let timeMin = new Date();
-    let [availability] = await this.freeBusy({
-      people: [calendarId],
+    let availability = await this.freeBusy({
+      people: [...calendarIds],
       timeMin,
       timeMax: new Date(timeMin.valueOf() + 60_000),
     });
-    if (!availability || availability.error === "notFound") return false;
-    if (availability.error) {
-      throw new Error(
-        `Google Calendar free/busy access check failed for ${calendarId}: ${availability.error}`);
-    }
-    return true;
+    return availability.map(({email, error}) => {
+      if (error === "notFound") return false;
+      if (error) {
+        throw new Error(`Google Calendar free/busy access check failed for ${email}: ${error}`);
+      }
+      return true;
+    });
   }
 
   async createEvent(
@@ -329,24 +480,67 @@ export class GoogleCalendarApi {
     return calendarEventFromGoogle(created, { includeDescriptions: true });
   }
 
+  /**
+   * Applies `patch` to the event. With `ifMatch`, Google applies it only while the event is still
+   * at that etag and answers 412 otherwise.
+   */
   async patchEvent(
     calendarId: string,
     eventId: string,
     patch: Partial<GoogleCalendarEvent>,
     sendUpdates: CalendarSendUpdates = "all",
+    ifMatch?: string,
   ): Promise<CalendarEvent> {
     let updated = await this.#fetch<GoogleCalendarEvent>(
       `/calendars/${encodeCalendarId(calendarId)}/events/${encodeURIComponent(eventId)}?sendUpdates=${encodeURIComponent(sendUpdates)}`,
-      { method: "PATCH", body: JSON.stringify(patch) },
+      {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+        ...(ifMatch ? { headers: { "If-Match": ifMatch } } : {}),
+      },
     );
     return calendarEventFromGoogle(updated, { includeDescriptions: true });
   }
 
-  async getEvent(calendarId: string, eventId: string): Promise<CalendarEvent> {
+  /**
+   * The event, with what every reader of the calendar sees of it as `role` was shown it, judged as
+   * strictly as can be without one.
+   */
+  async getEvent(calendarId: string, eventId: string, role: CalendarRole = {})
+      : Promise<LiveCalendarEvent & {sharing: EventSharing}> {
     let event = await this.#fetch<GoogleCalendarEvent>(
       `/calendars/${encodeCalendarId(calendarId)}/events/${encodeURIComponent(eventId)}`,
     );
-    return calendarEventFromGoogle(event, { includeDescriptions: true });
+    return {
+      ...calendarEventFromGoogle(event, { includeDescriptions: true }),
+      ...(event.eventType ? { eventType: event.eventType } : {}),
+      ...(event.eventLabelId ? { eventLabelId: event.eventLabelId } : {}),
+      ...(event.attendeesOmitted ? { attendeesOmitted: true } : {}),
+      ...(event.organizer ? { organizer: { self: event.organizer.self === true } } : {}),
+      ...(event.etag ? { etag: event.etag } : {}),
+      sharing: eventSharing(event, role, true),
+    };
+  }
+
+  /**
+   * Whether roles with private access now see no more of the event's details than every reader
+   * does (see sharedWithReaders), as the connected account sees it. So once Google has purged it,
+   * which it shows nobody; but a cancelled event keeps its details, and its visibility.
+   */
+  async readersSeeAsMuch(calendarId: string, eventId: string): Promise<boolean> {
+    let event = await this.#fetch<GoogleCalendarEvent>(
+      `/calendars/${encodeCalendarId(calendarId)}/events/${encodeURIComponent(eventId)}` +
+      "?fields=status,visibility,guestsCanSeeOtherGuests,recurringEventId",
+    ).catch(error => {
+      if (error instanceof GoogleCalendarApiError && (error.status === 404 || error.status === 410)) return undefined;
+      throw error;
+    });
+    // Google also answers 404 for a calendar the account can no longer read, and for a private
+    // event it hides from a role without private access (one marked free).
+    if (event === undefined) return this.hasCalendarRole(calendarId, hasCalendarPrivateAccessRole);
+    // A cancelled occurrence of a recurring event may carry no visibility of its own.
+    return sharedWithReaders(event) && (event.status !== "cancelled" || !event.recurringEventId ||
+      this.readersSeeAsMuch(calendarId, event.recurringEventId));
   }
 
   async deleteEvent(

@@ -1,6 +1,20 @@
 import { defineConfig } from 'vite-plus'
 
 /**
+ * workshop-frontend-experimental: imports of these folders of `src/`, whether by the `@/` alias or by a relative
+ * path from as deep as the app's folders go, which the alias alone would let through.
+ */
+const appFolders = (...folders: string[]) =>
+  folders.flatMap((folder) => [`@/${folder}/*`, `../${folder}/*`, `../../${folder}/*`, `../../../${folder}/*`])
+
+// workshop-frontend-experimental: the folders that talk to the backend. UI layers must not import them.
+const DATA_LAYERS = appFolders('rpc', 'chat', 'workspaces', 'aside', 'library', 'gadgets', 'connections', 'gatekeeperApps', 'settings', 'automations', 'notifications', 'feedbackReports')
+const DATA_LAYERS_MESSAGE =
+  'UI layers take plain props and callbacks. Data and RPC code lives in rpc/, chat/, workspaces/, aside/, library/, gadgets/, connections/, gatekeeperApps/, settings/, automations/, notifications/ and feedbackReports/, and routes connect it.'
+// workshop-frontend-experimental: the development-only gallery, which nothing that ships may import.
+const GALLERY = { group: appFolders('gallery'), message: 'The gallery is for development only.' }
+
+/**
  * Repo-wide toolchain config. Today this is the lint ruleset, moved here from `.oxlintrc.json` so
  * there is one place to look: `vp lint` reads it, and `vp check` runs lint without the format step
  * because the tree is not oxfmt-clean.
@@ -17,7 +31,7 @@ export default defineConfig({
       suspicious: 'error',
     },
     plugins: ['typescript', 'unicorn', 'oxc', 'import'],
-    jsPlugins: ['./scripts/oxlint-plugin.mjs'],
+    jsPlugins: ['./scripts/oxlint-plugin.ts'],
     options: {
       // Note: type-aware linting is intentionally not enabled yet.
       // Enabling them is its own change: triage the first run's findings, decide a `no-floating-promises` policy (RPC promise
@@ -90,6 +104,11 @@ export default defineConfig({
     ignorePatterns: [
       '**/dist/**',
       '**/generated/**',
+      // Bundled blueprint files are user-authored gadget source extracted verbatim for review. They
+      // do not follow the host repository's lint rules and must round-trip without code changes.
+      '**/bundled-blueprints/blueprints/*/files/**',
+      // The draft editor is kept as it was written, which was not to these rules.
+      'packages/workshop-frontend-experimental/src/billow/**',
       '**/*.gen.ts',
       '**/node_modules/**',
       '**/.wrangler/**',
@@ -102,6 +121,105 @@ export default defineConfig({
         env: {
           browser: true,
           es2024: true,
+        },
+      },
+      {
+        files: ['packages/workshop-frontend-experimental/**/*.{ts,tsx}'],
+        plugins: ['typescript', 'unicorn', 'oxc', 'import', 'react', 'jsx-a11y'],
+        env: {
+          browser: true,
+          es2024: true,
+        },
+      },
+      {
+        // workshop-frontend-experimental layering: components <- blocks <- layouts <- routes. Imports point down
+        // only. An override replaces the base `no-restricted-imports` entry, so the `typescript`
+        // restriction is repeated.
+        // `hooks/` holds feature-independent hooks, at the level of components.
+        files: ['packages/workshop-frontend-experimental/src/{components,hooks}/**/*.{ts,tsx}'],
+        rules: {
+          'no-restricted-imports': [
+            'error',
+            {
+              paths: [{ name: 'typescript', allowTypeImports: true, message: 'Import `typescript6` instead.' }],
+              patterns: [
+                {
+                  group: appFolders('blocks', 'layouts', 'routes'),
+                  message: 'Components are the lowest layer; they cannot import blocks, layouts or routes.',
+                },
+                { group: DATA_LAYERS, message: DATA_LAYERS_MESSAGE },
+                GALLERY,
+              ],
+            },
+          ],
+        },
+      },
+      {
+        files: ['packages/workshop-frontend-experimental/src/blocks/**/*.{ts,tsx}'],
+        rules: {
+          'no-restricted-imports': [
+            'error',
+            {
+              paths: [{ name: 'typescript', allowTypeImports: true, message: 'Import `typescript6` instead.' }],
+              patterns: [
+                {
+                  group: appFolders('layouts', 'routes'),
+                  message: 'Blocks compose components; they cannot import layouts or routes.',
+                },
+                { group: DATA_LAYERS, message: DATA_LAYERS_MESSAGE },
+                GALLERY,
+              ],
+            },
+          ],
+        },
+      },
+      {
+        files: ['packages/workshop-frontend-experimental/src/layouts/**/*.{ts,tsx}'],
+        rules: {
+          'no-restricted-imports': [
+            'error',
+            {
+              paths: [{ name: 'typescript', allowTypeImports: true, message: 'Import `typescript6` instead.' }],
+              patterns: [
+                { group: appFolders('routes'), message: 'Layouts are composed by routes, not the reverse.' },
+                { group: DATA_LAYERS, message: DATA_LAYERS_MESSAGE },
+                GALLERY,
+              ],
+            },
+          ],
+        },
+      },
+      {
+        // The data folders feed the UI through routes; they never import routes themselves.
+        files: ['packages/workshop-frontend-experimental/src/{rpc,chat,workspaces,aside,library,gadgets,connections,gatekeeperApps,settings,automations,notifications,feedbackReports}/**/*.{ts,tsx}'],
+        rules: {
+          'no-restricted-imports': [
+            'error',
+            {
+              paths: [{ name: 'typescript', allowTypeImports: true, message: 'Import `typescript6` instead.' }],
+              patterns: [{ group: appFolders('routes'), message: 'Data code cannot import routes.' }, GALLERY],
+            },
+          ],
+        },
+      },
+      {
+        // Plain modules any layer may use: what a file is (`files/`) and what is kept on this
+        // device (`prefs/`). They know no UI and no backend.
+        files: ['packages/workshop-frontend-experimental/src/{files,prefs}/**/*.{ts,tsx}'],
+        rules: {
+          'no-restricted-imports': [
+            'error',
+            {
+              paths: [{ name: 'typescript', allowTypeImports: true, message: 'Import `typescript6` instead.' }],
+              patterns: [
+                {
+                  group: appFolders('components', 'hooks', 'blocks', 'layouts', 'routes', 'gallery'),
+                  message: 'files/ and prefs/ are plain modules beneath every layer; they cannot import UI.',
+                },
+                { group: DATA_LAYERS, message: 'files/ and prefs/ are plain modules beneath every layer; they cannot import data code.' },
+              ],
+            },
+          ],
         },
       },
       {
@@ -120,12 +238,49 @@ export default defineConfig({
           'packages/workshop-backend/**/*.ts',
           'packages/router/**/*.ts',
           'packages/gatekeeper-*/src/**/*.ts',
+          'packages/pdf-renderer/src/**/*.ts',
           'packages/workshop-shared/**/*.ts',
           'packages/typed-storage/**/*.ts',
         ],
         env: {
           serviceworker: true,
           es2024: true,
+        },
+      },
+      {
+        // Declarations the agent receives as verbatim text (mostly through a `.txt` symlink to the
+        // file), so nothing resolves their imports for it.
+        files: [
+          'packages/gatekeeper-*/src/*types.d.ts',
+          'packages/mcp-shared/src/types.d.ts',
+          'packages/workshop-backend/src/*-binding.d.ts',
+        ],
+        // Configurator declarations type the iframe-facing `ui` API, not the agent's, and import
+        // freely. `*` above already stops at `src/`; this keeps a wider glob from reaching them.
+        excludeFiles: ['**/configurator/**'],
+        rules: {
+          'gadgets/self-contained-agent-types': 'error',
+        },
+      },
+      {
+        // `type-bundle.ts` strips exactly these imports before concatenating the imported
+        // declarations into the same agent bundle, so they do resolve for the agent. The
+        // rendering declarations are sent to an agent that already holds that bundle.
+        files: [
+          'packages/gatekeeper-google/src/{docs,drive,drive-read,sheets,slides,tasks}-types.d.ts',
+          'packages/gatekeeper-google/src/{sheets,slides}-rendering-types.d.ts',
+        ],
+        rules: {
+          'gadgets/self-contained-agent-types': [
+            'error',
+            {
+              allow: [
+                './comment-types', './docs-read-types', './docs-types', './drive-read-types',
+                './sheets-read-types', './sheets-types', './slides-read-types', './slides-types',
+                './task-list-types',
+              ],
+            },
+          ],
         },
       },
       {
@@ -137,17 +292,29 @@ export default defineConfig({
         },
       },
       {
-        files: ['scripts/**/*.ts', 'scripts/**/*.mjs'],
+        // Hook tests capture the hook's return value from a throwaway probe component into a `let`
+        // in the enclosing `describe` -- reassigning an outer variable during render is the whole
+        // point there, not the production side effect this rule guards against.
+        files: ['packages/workshop-frontend/**/*.test.tsx'],
+        plugins: ['typescript', 'unicorn', 'oxc', 'import', 'react', 'jsx-a11y', 'vitest'],
+        rules: {
+          'react/globals': 'off',
+        },
+      },
+      {
+        // Node programs: the repo's scripts, and the `cf-os api` CLI (packages/api-cli), which Node
+        // runs from its TypeScript sources.
+        files: ['scripts/**/*.ts', 'packages/api-cli/**/*.ts'],
         env: {
           node: true,
           es2024: true,
         },
       },
       {
-        // `scripts/` tests run under `node --test`, not vitest, so they must not pick up the
-        // vitest override above (which would supply vitest globals and drop `env: node`). Ordered
-        // last so it wins over that entry.
-        files: ['scripts/**/*.test.ts'],
+        // `scripts/` and `packages/api-cli` tests run under `node --test`, not vitest, so they must
+        // not pick up the vitest override above (which would supply vitest globals and drop
+        // `env: node`). Ordered last so it wins over that entry.
+        files: ['scripts/**/*.test.ts', 'packages/api-cli/**/*.test.ts'],
         plugins: ['typescript', 'unicorn', 'oxc', 'import'],
         env: {
           node: true,

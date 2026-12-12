@@ -7,7 +7,8 @@ import { createWorkshopLogger } from "./observability";
 import { getAuthGatekeeperAllowlist, isPasswordAuthEnabled } from "./auth/config.js";
 import { isCloudflareLimitsEnabled } from "./ai-gateway-billing/config.js";
 import { getAuthVendorBinding } from "./auth/auth-vendors.js";
-import { readAdminConfig } from "./admin-config.js";
+import { adminConnectionEnabled, readAdminConfig } from "./admin-config.js";
+import { adminAccessPolicy, feedbackReportsEnabled } from "./admin-access.js";
 import { siteLogoImage } from "./site-logo.js";
 
 const logger = createWorkshopLogger("workshop.deployment.config");
@@ -39,6 +40,11 @@ export async function getAuthVendors(env: Cloudflare.Env): Promise<AuthVendorInf
   return results.filter((v): v is AuthVendorInfo => v !== null);
 }
 
+/** This backend version's id, or undefined where it has none; see ServerConfig.backendVersion. */
+export function backendVersion(env: Cloudflare.Env): string | undefined {
+  return env.CF_VERSION_METADATA?.id || undefined;
+}
+
 export async function getServerConfig(env: Cloudflare.Env): Promise<ServerConfig> {
   // The admin-config KV get and the per-vendor describe() RPCs are independent — run them
   // concurrently so the KV get isn't serialized ahead of N cross-Worker calls on every (re)connect.
@@ -50,13 +56,23 @@ export async function getServerConfig(env: Cloudflare.Env): Promise<ServerConfig
   return {
     authVendors,
     passwordAuthEnabled: isPasswordAuthEnabled(env),
+    authMode: env.CF_ACCESS_AUD ? "cfAccess" : "token",
     cloudflareLimitsEnabled: isCloudflareLimitsEnabled(env),
     signupsEnabled: config.signupsEnabled,
+    userSearchEnabled: config.userSearchEnabled,
+    snapshotSharingEnabled: config.snapshotSharingEnabled,
+    adminConnectionEnabled: adminConnectionEnabled(config),
     siteName: config.siteName,
     siteLogo: siteLogoImage(config.siteLogoConfigured),
     announcement: config.announcement,
     banner: config.banner.text,
     bannerColor: config.banner.color,
     accentColor: config.accentColor,
+    webPushPublicKey: env.NOTIFICATION_WEB_PUSH_PUBLIC_KEY,
+    // All a member's client learns of the admin access settings: whether a content grant can be
+    // given. The level, its bound and the retention stay with the admins.
+    ...(adminAccessPolicy(config, env).access === "content" && { adminContentGrants: true }),
+    ...(feedbackReportsEnabled(env) && { feedbackReports: true }),
+    backendVersion: backendVersion(env),
   };
 }

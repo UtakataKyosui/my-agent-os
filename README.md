@@ -157,8 +157,8 @@ In the age of AI, this change is critically important. On one hand, AI empowers 
 
 ### Sandboxed and secure by default
 
-Each Gadget runs in a secure sandbox that prevents it from talking to the internet at all without your explicit consent. In particular:
-* The server runs in a [Dynamic Worker](https://blog.cloudflare.com/dynamic-workers/) which has had its access to the internet disabled. It can only communicate with specific external resources that you have explicitly designated, via [Workers Bindings](https://blog.cloudflare.com/workers-environment-live-object-bindings/).
+Each Gadget runs in a secure sandbox that prevents it from sending your data to the internet without your explicit consent. In particular:
+* The server runs in a [Dynamic Worker](https://blog.cloudflare.com/dynamic-workers/) which has had its internet access carefully limited. By default, it can read public web sites, but not write to them, nor access any private data. To go beyond that, you must explicitly grant access to specific resources, via [Workers Bindings](https://blog.cloudflare.com/workers-environment-live-object-bindings/).
 * The client code runs in a sandboxed iframe. This iframe can communicate with its server only via a Cap'n Web RPC session provided over `postMessage()` to the parent frame. The iframe is otherwise blocked from accessing the internet (to the maximum extent allowed by browsers, via `Content-Security-Policy` and iframe sandbox settings).
 
 ### Capability-based access control
@@ -215,6 +215,9 @@ Each gatekeeper package contains instructions for how to set it up:
 * [Home Assistant](packages/gatekeeper-homeassistant/README.md)
 * [Slack API](packages/gatekeeper-slack/README.md)
 * [Spotify](packages/gatekeeper-spotify/README.md)
+* [Microsoft 365](packages/gatekeeper-microsoft/README.md)
+* [PagerDuty API](packages/gatekeeper-pagerduty/README.md)
+* [X API](packages/gatekeeper-x/README.md)
 * [ZoomInfo API](packages/gatekeeper-zoominfo/README.md)
 
 ## Developing
@@ -244,5 +247,5 @@ Cloudflare OS has far too many open source dependencies to list here. But, we'd 
 
 * [Pi](https://pi.dev/) (specifically, `pi-agent-core`), which made it easy to support every LLM provider with one API.
 * [CodeMirror](https://codemirror.net/) provides our code editor UI and operational transform implementation for synchronizing real-time edits.
-* [isomorphic-git](https://isomorphic-git.org/) is used to implement the backing storage for Gadget code and integration with external git servers.
+* [isomorphic-git](https://isomorphic-git.org/) lets the Context Library sync documents from external git servers.
 * [Vite](https://vite.dev/), which makes the development loop so pleasant.

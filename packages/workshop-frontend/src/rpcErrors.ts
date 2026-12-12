@@ -1,4 +1,9 @@
-import { AUTH_ERROR_MESSAGES, getAuthErrorCode } from '@gadgets/workshop-shared/api'
+import {
+  AUTH_ERROR_MESSAGES,
+  GATEKEEPER_ERROR_CODES,
+  getAuthErrorCode,
+  getGatekeeperErrorCode,
+} from '@gadgets/workshop-shared/api'
 import { reportIssue } from './errorReporting'
 
 // Classifies errors surfaced through capnweb RPC. The backend runs with
@@ -85,6 +90,19 @@ export function isTransientRpcError(err: unknown): boolean {
 }
 
 /**
+ * True for a failure the workspace's replacement session cures: a call refused because its
+ * connection is blocked until a scheduled restart lands, or the browser losing its session. Adding
+ * a connection restarts the workspace while a "build" collaborator is live, the creator's own
+ * session included, so work that follows a create can fail this way and should be finished on the
+ * new session. A flagged Durable Object reset is not one of these: it can come from downstream
+ * (a vendor's describe()) over a healthy session that nothing replaces.
+ */
+export function isCuredByReplacementSession(err: unknown): boolean {
+  return getGatekeeperErrorCode(err) === GATEKEEPER_ERROR_CODES.pendingRestart ||
+    classifyRpcError(err) === 'connection'
+}
+
+/**
  * Logs an RPC failure: quietly for transient errors (a retry or reconnect is expected to cure
  * them), loudly otherwise. Returns true when transient so call sites can skip their toasts.
  * Pass `reportSite` from action paths (sends, creates) to also report do-reset errors to the
@@ -99,6 +117,17 @@ export function logRpcFailure(
   if (transient) console.debug(message, err)
   else console.error(message, err)
   return transient
+}
+
+/**
+ * The server's own account of a failed RPC, for the description of a toast whose title only names
+ * the action — a refusal such as a disabled model says what the user can do about it. Undefined
+ * for a non-Error throw, an empty message, and a transient (connection or Durable Object reset)
+ * failure, whose message is a transport or runtime string.
+ */
+export function rpcFailureDescription(err: unknown): string | undefined {
+  if (!(err instanceof Error) || !err.message || isTransientRpcError(err)) return undefined
+  return err.message
 }
 
 // No client-side retry lives here on purpose: the Worker owns DO-reset recovery (fresh stubs,

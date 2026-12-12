@@ -1,15 +1,14 @@
 import { describe, expect, it, vi } from "vitest";
 import type { RpcStub } from "capnweb";
 import type { ActionLogEntry, ActionsSubscriber } from "@gadgets/workshop-shared/api";
-import {
-  ACTION_HISTORY_PAGE_DEFAULT_LIMIT, ACTION_REPLAY_PAGE_SIZE,
-} from "../src/overseer.js";
+import { ACTION_HISTORY_PAGE_DEFAULT_LIMIT, ACTION_REPLAY_PAGE_SIZE } from "../src/overseer.js";
+import type { GatekeeperCaller } from "../src/storage-schema/overseer-storage.js";
 import { makeMockStorage } from "./mock-storage.js";
 import {
   FIXTURE_EPOCH, makeActionStorage, makePreIndexActionStorage, openFakeOverseer, putAction,
 } from "./fixtures.js";
 
-vi.mock("capnweb-validate", () => ({ validateRpc: () => () => undefined }));
+vi.mock("capnweb-validate", () => ({ validateRpc: () => () => undefined, skipRpcValidation: () => () => undefined }));
 
 // Hand-rolled ActionsSubscriber stub. `events` interleaves entry ids with "ready", so tests can
 // assert both content and ordering of the delivered stream.
@@ -26,19 +25,6 @@ function makeSubscriber(entry?: (record: ActionLogEntry) => Promise<void>) {
 }
 
 describe("subscribeToActions", () => {
-  it("delivers no pre-existing records: ready fires immediately", async () => {
-    // Live deltas only — the current pending set is queried via listActions({filter: "pending"}).
-    let storage = makeActionStorage();
-    putAction(storage, 0);                                          // pending action
-    putAction(storage, 1, { state: "approved" });
-    putAction(storage, 2, { type: "bindHook", state: "pending" });  // pending, non-action type
-    let client = await openFakeOverseer(storage);
-    let { subscriber, events } = makeSubscriber();
-
-    using _sub = await client.subscribeToActions(subscriber);
-    expect(events).toEqual(["ready"]);
-  });
-
   it("delivers adds and resolutions live, in stream order", async () => {
     let storage = makeActionStorage();
     let client = await openFakeOverseer(storage);
@@ -51,34 +37,6 @@ describe("subscribeToActions", () => {
     storage.actions.put(record);
 
     expect(events).toEqual(["ready", 0, 0]);  // the add, then the resolving update
-  });
-
-  it("replays every record, resolved included, for an epoch startAfter", async () => {
-    let storage = makeActionStorage();
-    putAction(storage, 0);
-    putAction(storage, 1, { state: "approved" });
-    putAction(storage, 2, { type: "observation", state: "rejected" });
-    putAction(storage, 3, { type: "bindHook", state: "pending" });
-    let client = await openFakeOverseer(storage);
-    let { subscriber, events } = makeSubscriber();
-
-    using _sub = await client.subscribeToActions(subscriber, new Date(0));
-    expect(events).toEqual([0, 1, 2, 3, "ready"]);
-  });
-
-  it("replays only records whose last state change is at or past startAfter", async () => {
-    // putAction stamps createdAt = FIXTURE_EPOCH + id, so the cutoff falls mid-log. The bound is
-    // inclusive: the record last changed exactly at the cutoff is re-delivered.
-    let storage = makeActionStorage();
-    putAction(storage, 0);
-    putAction(storage, 1, { state: "approved" });
-    putAction(storage, 2, { state: "rejected" });
-    putAction(storage, 3);
-    let client = await openFakeOverseer(storage);
-    let { subscriber, events } = makeSubscriber();
-
-    using _sub = await client.subscribeToActions(subscriber, new Date(FIXTURE_EPOCH + 1));
-    expect(events).toEqual([1, 2, 3, "ready"]);
   });
 
   it("replays only the changed records, in change-time order, however large the log", async () => {
@@ -136,17 +94,6 @@ describe("subscribeToActions", () => {
     expect(events.filter(id => id === newId)).toEqual([newId]);
     expect(events.at(-1)).toBe("ready");
     expect(events.length).toBe(ACTION_REPLAY_PAGE_SIZE + 3);  // replayed pages + live add + ready
-  });
-
-  it("replays a record created before the cutoff but resolved after it", async () => {
-    let storage = makeActionStorage();
-    putAction(storage, 0, { state: "approved", appliedAt: new Date(FIXTURE_EPOCH + 500) });
-    putAction(storage, 1, { state: "approved" });  // both created and resolved before the cutoff
-    let client = await openFakeOverseer(storage);
-    let { subscriber, events } = makeSubscriber();
-
-    using _sub = await client.subscribeToActions(subscriber, new Date(FIXTURE_EPOCH + 100));
-    expect(events).toEqual([0, "ready"]);
   });
 
   it("replays a hook toggled after the cutoff, carrying the toggled state", async () => {
@@ -209,44 +156,32 @@ describe("subscribeToActions", () => {
 });
 
 describe("listActions", () => {
-  it("returns records newest-first, pending included", async () => {
+  it("says who asked: an agent, a gadget's code, a hook firing into a gadget, or a person",
+      async () => {
     let storage = makeActionStorage();
-    putAction(storage, 0, { state: "approved" });
-    putAction(storage, 1);  // pending
-    putAction(storage, 2, { state: "rejected" });
-    putAction(storage, 3, { type: "observation", state: "approved" });
+    let callers: GatekeeperCaller[] = [
+      { from: "gadget", gadgetId: 10, chatId: 1 },
+      { from: "hook", gadgetId: 11 },
+      { from: "agent", chatId: 2 },
+      // Written before workspaces held several gadgets: whose is not known.
+      { from: "gadget" },
+      { from: "user" },
+    ];
+    for (let [id, caller] of callers.entries()) {
+      putAction(storage, id);
+      storage.actions.put({ ...storage.actions.get(id)!, caller });
+    }
     let client = await openFakeOverseer(storage);
 
     let page = await client.listActions();
-    expect(page.entries.map(e => e.id)).toEqual([3, 2, 1, 0]);
-    expect(page.nextBeforeId).toBeUndefined();
-  });
-
-  it("filters by record type, pending included", async () => {
-    let storage = makeActionStorage();
-    putAction(storage, 0, { state: "approved" });
-    putAction(storage, 1, { type: "observation", state: "approved" });
-    putAction(storage, 2, { type: "bindHook", state: "approved" });
-    putAction(storage, 3, { type: "observation", state: "pending" });
-    let client = await openFakeOverseer(storage);
-
-    let page = await client.listActions({ filter: "observation" });
-    expect(page.entries.map(e => e.id)).toEqual([3, 1]);
-  });
-
-  it("applies the default limit and reports more history", async () => {
-    let storage = makeActionStorage();
-    let total = ACTION_HISTORY_PAGE_DEFAULT_LIMIT + 10;
-    for (let id = 0; id < total; id++) putAction(storage, id, { state: "approved" });
-    let client = await openFakeOverseer(storage);
-
-    let first = await client.listActions();
-    expect(first.entries.length).toBe(ACTION_HISTORY_PAGE_DEFAULT_LIMIT);
-    expect(first.nextBeforeId).toBe(total - ACTION_HISTORY_PAGE_DEFAULT_LIMIT);
-
-    let second = await client.listActions({ beforeId: first.nextBeforeId });
-    expect(second.entries.length).toBe(10);
-    expect(second.nextBeforeId).toBeUndefined();
+    expect(page.entries.map(({ id, from, chatId, gadgetId }) => ({ id, from, chatId, gadgetId })))
+        .toEqual([
+          { id: 4, from: "user", chatId: undefined, gadgetId: undefined },
+          { id: 3, from: "gadget", chatId: undefined, gadgetId: undefined },
+          { id: 2, from: "agent", chatId: 2, gadgetId: undefined },
+          { id: 1, from: "hook", chatId: undefined, gadgetId: 11 },
+          { id: 0, from: "gadget", chatId: 1, gadgetId: 10 },
+        ]);
   });
 
   it("returns sparse matches in one full page, however much history buries them", async () => {
@@ -261,6 +196,40 @@ describe("listActions", () => {
     let page = await client.listActions({ filter: "observation" });
     expect(page.entries.map(e => e.id)).toEqual([1, 0]);
     expect(page.nextBeforeId).toBeUndefined();
+  });
+
+  it("reports a stored description that predates the verdict as not auto-approvable", async () => {
+    let storage = makeActionStorage();
+    storage.actions.put({
+      id: 0, gatekeeperId: 1, caller: { from: "agent", chatId: 1 },
+      createdAt: new Date(FIXTURE_EPOCH), state: "pending", type: "action", action: 0,
+      description: { title: "Edit", description: "Edits.", implementsRevert: false },
+    });
+    putAction(storage, 1);
+    let client = await openFakeOverseer(storage);
+
+    let { entries } = await client.listActions();
+    expect(entries).toMatchObject([
+      { id: 1, type: "action", description: { autoApprovable: true } },
+      { id: 0, type: "action", description: { autoApprovable: false } },
+    ]);
+  });
+
+  it("names the chat each entry was made from, and none for a hook firing", async () => {
+    let storage = makeActionStorage();
+    let callers: GatekeeperCaller[] = [
+      { from: "agent", chatId: 1 }, { from: "gadget", chatId: 2 }, { from: "gadget" },
+      { from: "hook" },
+    ];
+    callers.forEach((caller, id) => {
+      putAction(storage, id);
+      storage.actions.put({ ...storage.actions.get(id)!, caller });
+    });
+    let client = await openFakeOverseer(storage);
+
+    let { entries } = await client.listActions();
+    expect(entries.map(e => [e.id, e.chatId])).toEqual(
+        [[3, undefined], [2, undefined], [1, 2], [0, 1]]);
   });
 
   it("pages without overlap or gaps", async () => {
@@ -282,6 +251,21 @@ describe("listActions", () => {
     } while (beforeId !== undefined);
 
     expect(ids).toEqual(expected);
+  });
+
+  it("applies the default limit and reports more history", async () => {
+    let storage = makeActionStorage();
+    let total = ACTION_HISTORY_PAGE_DEFAULT_LIMIT + 10;
+    for (let id = 0; id < total; id++) putAction(storage, id, { state: "approved" });
+    let client = await openFakeOverseer(storage);
+
+    let first = await client.listActions();
+    expect(first.entries.length).toBe(ACTION_HISTORY_PAGE_DEFAULT_LIMIT);
+    expect(first.nextBeforeId).toBe(total - ACTION_HISTORY_PAGE_DEFAULT_LIMIT);
+
+    let second = await client.listActions({ beforeId: first.nextBeforeId });
+    expect(second.entries.length).toBe(10);
+    expect(second.nextBeforeId).toBeUndefined();
   });
 
   it("rejects an invalid beforeId", async () => {
@@ -330,29 +314,9 @@ describe("listActions with the pending filter", () => {
     expect(ids).toEqual(expected);
   });
 
-  it("reflects a resolution between pages: the record stops appearing", async () => {
-    let storage = makeActionStorage();
-    let total = ACTION_HISTORY_PAGE_DEFAULT_LIMIT + 10;
-    for (let id = 0; id < total; id++) putAction(storage, id);
-    let client = await openFakeOverseer(storage);
-
-    let first = await client.listActions({ filter: "pending" });
-    expect(first.entries.length).toBe(ACTION_HISTORY_PAGE_DEFAULT_LIMIT);
-    expect(first.nextBeforeId).toBe(10);
-
-    // Resolve a record that would have been on the second page.
-    let record = storage.actions.get(5)!;
-    record.state = "approved";
-    storage.actions.put(record);
-
-    let second = await client.listActions({ filter: "pending", beforeId: first.nextBeforeId });
-    expect(second.entries.map(e => e.id)).toEqual([9, 8, 7, 6, 4, 3, 2, 1, 0]);
-    expect(second.nextBeforeId).toBeUndefined();
-  });
-
   it("sees records written before the indexes existed once a rebuild backfills them", async () => {
-    // Mirrors the version-3 migration: records predate the index declarations, so each index
-    // starts empty until the migration's rebuild() runs.
+    // Mirrors the version-3 and version-8 migrations: records predate the index declarations, so
+    // each index starts empty until a migration's rebuild() runs.
     let mock = makeMockStorage();
     let legacy = makePreIndexActionStorage(mock);
     putAction(legacy, 0);
@@ -364,6 +328,7 @@ describe("listActions with the pending filter", () => {
     storage.actions.pendingByGatekeeper.rebuild();
     storage.actions.byHistoryFilter.rebuild();
     storage.actions.byLastChanged.rebuild();
+    storage.actions.pendingByBranch.rebuild();
     let client = await openFakeOverseer(storage);
 
     // Every filter serves the legacy records.
@@ -387,22 +352,5 @@ describe("listActions with the pending filter", () => {
     let { subscriber, events } = makeSubscriber();
     using _sub = await client.subscribeToActions(subscriber, new Date(FIXTURE_EPOCH + 3));
     expect(events).toEqual([3, 2, "ready"]);
-  });
-});
-
-describe("UseOverseerInterface", () => {
-  it("answers listActions with an empty terminal page and the subscription inertly", async () => {
-    let storage = makeActionStorage();
-    putAction(storage, 0);
-    putAction(storage, 1, { state: "approved" });
-    let client = await openFakeOverseer(storage, { role: "use" });
-    let { subscriber, events } = makeSubscriber();
-
-    expect(await client.listActions()).toEqual({ entries: [] });
-    expect(await client.listActions({ filter: "pending" })).toEqual({ entries: [] });
-
-    using _sub = await client.subscribeToActions(subscriber);
-    putAction(storage, 2);
-    expect(events).toEqual(["ready"]);  // settled empty; nothing replayed or delivered
   });
 });

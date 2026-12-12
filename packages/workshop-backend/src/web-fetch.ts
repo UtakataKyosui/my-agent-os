@@ -1,7 +1,9 @@
 // Built-in WebFetch capability for the agent.
 //
-// Provides an HTTP GET against arbitrary public HTTPS URLs. There is intentionally no
-// support for POST/PUT/DELETE/PATCH or for forwarding credentials.
+// Provides an HTTP GET against public HTTPS URLs, sent through a FetchLoopback (see
+// fetch-loopback.ts), which applies the workspace's fetch policy to every hop: in a workspace that
+// has observed restricted data, only the hosts an admin trusts are reachable. There is
+// intentionally no support for POST/PUT/DELETE/PATCH or for forwarding credentials.
 //
 // Document-to-Markdown conversion is delegated to Cloudflare Workers AI's
 // `env.WORKERS_AI.toMarkdown()` utility, which handles HTML, PDF, DOCX, XLSX/XLS, ODT/ODS,
@@ -27,6 +29,8 @@ import type { AiGatewayConfig } from "./ai-gateway";
 export type WebFetchEnv = {
   ai: Ai;
   gateway: AiGatewayConfig | null;
+  /** Sends each request: a FetchLoopback for the chat, which decides what it may reach. */
+  fetcher: Fetcher;
 };
 
 export type WebFetchInput = {
@@ -53,17 +57,40 @@ export type WebFetchResult = {
 const HARD_MAX_BYTES = 5 * 1024 * 1024;     // 5 MiB after which we always truncate
 const DEFAULT_MAX_BYTES = 1 * 1024 * 1024;  // 1 MiB default cap when caller didn't specify
 const FETCH_TIMEOUT_MS = 30_000;
-const USER_AGENT = "GadgetsWebFetch/1.0";
+// The Fetch standard's limit, which `redirect: "follow"` applies too.
+const MAX_REDIRECTS = 20;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+/**
+ * The `accept` header `webFetch` sends, and the only caller header a FetchLoopback sends in a
+ * workspace that has observed restricted data.
+ */
+export const WEB_FETCH_ACCEPT =
+    "text/markdown,text/html;q=0.9,text/plain;q=0.9,application/json;q=0.9,application/xhtml+xml;q=0.9,*/*;q=0.8";
+
+/** Marks a FetchLoopback's refusal, as `denied` or `approval-requested` (see fetch-loopback.ts). */
+export const FETCH_REFUSED_HEADER = "cloudflare-os-fetch-refused";
+
+/** Names the URL a FetchLoopback's response came from, when it followed redirects itself. */
+export const FETCH_URL_HEADER = "cloudflare-os-fetch-url";
+
+// A `cdn-cgi` segment anywhere in the path, since an origin may resolve `..` before routing it.
+const CDN_CGI_PATH = /(^|[/\\])cdn-cgi([/\\]|$)/i;
+
+// Decodes each `%XX` escape once, as Cloudflare's edge does: it sends /%63dn-cgi/ to /cdn-cgi/ but
+// serves /%2563dn-cgi/ as an ordinary path. Unlike decodeURIComponent, it leaves a stray `%` as is.
+function decodeEscapes(path: string): string {
+  return path.replace(/%([0-9a-f]{2})/gi, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)));
+}
 
 /**
- * Validate a URL string for use with webFetch. Throws on bad input. Returns the parsed URL
- * on success.
+ * Validate a URL string for use with webFetch, whether the agent asked for it or a redirect led
+ * to it. Throws on bad input. Returns the parsed URL on success.
  *
  * Note: we do NOT inspect the hostname for "looks-internal" patterns here. That kind of
  * blocklist is fundamentally unsound because a symbolic hostname can resolve to any IP at
  * fetch time. SSRF protection is provided post-DNS-lookup by workerd (see the file header).
  */
-export function validateWebFetchUrl(input: string): URL {
+export function validateWebFetchUrl(input: string, allowedHosts?: ReadonlySet<string>): URL {
   let parsed: URL;
   try {
     parsed = new URL(input);
@@ -82,7 +109,63 @@ export function validateWebFetchUrl(input: string): URL {
     throw new Error("URLs with embedded credentials are not allowed.");
   }
 
+  if (allowedHosts) {
+    if (!allowedHosts.has(parsed.host)) {
+      throw new Error(
+        `This workspace has observed sensitive data, so it may only fetch from ` +
+          `${[...allowedHosts].join(", ")}.`,
+      );
+    }
+    // A query string can make a trusted host act on data the agent chose, as a reflected search
+    // or a `?url=` proxy does.
+    if (parsed.search) {
+      throw new Error(
+        "This workspace has observed sensitive data, so it may not fetch URLs with a query string.",
+      );
+    }
+    // Cloudflare answers /cdn-cgi/ on every zone it proxies, and some of it (Image Transformations,
+    // for one) can fetch another origin named in the path, which trusting the host doesn't cover.
+    if (CDN_CGI_PATH.test(decodeEscapes(parsed.pathname))) {
+      throw new Error("This workspace has observed sensitive data, so it may not fetch /cdn-cgi/ paths.");
+    }
+  }
+
   return parsed;
+}
+
+/** The `location` of a redirect a client follows, or null if `response` is not one. */
+export function redirectLocation(response: Response): string | null {
+  return REDIRECT_STATUSES.has(response.status) ? response.headers.get("location") : null;
+}
+
+/**
+ * Requests `url` with `send`, following redirects by hand so that each hop passes
+ * validateWebFetchUrl before it is sent. Resolves to the final response and the URL it came from.
+ */
+export async function fetchFollowingRedirects(
+  url: URL,
+  send: (url: URL) => Promise<Response>,
+): Promise<{ response: Response; url: URL }> {
+  for (let redirects = 0; ; ++redirects) {
+    const response = await send(url);
+    const location = redirectLocation(response);
+    if (location === null) return { response, url };
+
+    await response.body?.cancel();
+    if (redirects === MAX_REDIRECTS) {
+      throw new Error(`Gave up after ${MAX_REDIRECTS} redirects.`);
+    }
+    const next = URL.parse(location, url.href);
+    if (next === null) {
+      throw new Error(`The site redirected to an invalid URL: ${location}`);
+    }
+    try {
+      url = validateWebFetchUrl(next.href);
+    } catch (err) {
+      throw new Error(`The site redirected to ${next.href}, which is not allowed: ` +
+          (err instanceof Error ? err.message : String(err)), { cause: err });
+    }
+  }
 }
 
 // Read up to `maxBytes` from the body of a response. Returns the raw bytes (so callers can
@@ -232,20 +315,6 @@ async function convertToMarkdown(
 }
 
 
-
-// Parse the Content-Signal response header (https://contentsignals.org/) and check whether
-// a specific signal is present and set to "no". The header is a comma-separated list of
-// key=value pairs, e.g. `ai-train=yes, search=yes, ai-input=no`.
-function contentSignalDenies(response: Response, signal: string): boolean {
-  const header = response.headers.get("content-signal");
-  if (!header) return false;
-  for (const part of header.split(",")) {
-    const [key, value] = part.split("=").map((s) => s.trim().toLowerCase());
-    if (key === signal && value === "no") return true;
-  }
-  return false;
-}
-
 /**
  * Format a `WebFetchResult` as a single string for the agent: a small YAML frontmatter
  * header followed by `---` then the body. This is friendlier to LLMs than a JSON-wrapped
@@ -265,11 +334,15 @@ export function formatWebFetchResult(result: WebFetchResult): string {
   return lines.join("\n");
 }
 
+/**
+ * Fetches `input.url` through `env.fetcher`. Resolves to the page, or, where the fetcher asked the
+ * user to approve a URL, to the message telling the agent so; its turn then ends.
+ */
 export async function webFetch(
   env: WebFetchEnv,
   input: WebFetchInput,
-): Promise<WebFetchResult> {
-  const parsed = validateWebFetchUrl(input.url);
+): Promise<WebFetchResult | { approvalMessage: string }> {
+  const requested = validateWebFetchUrl(input.url);
 
   const requestedMax = input.maxBytes ?? DEFAULT_MAX_BYTES;
   const maxBytes = Math.min(
@@ -281,21 +354,17 @@ export async function webFetch(
   const timeoutId = setTimeout(() => abortController.abort(), FETCH_TIMEOUT_MS);
 
   let response: Response;
+  let finalUrl: URL;
   try {
-    response = await fetch(parsed.toString(), {
-      method: "GET",
-      redirect: "follow",
-      headers: {
-        "user-agent": USER_AGENT,
-        "accept": "text/markdown,text/html;q=0.9,text/plain;q=0.9,application/json;q=0.9,application/xhtml+xml;q=0.9,*/*;q=0.8",
-      },
-      signal: abortController.signal,
-    });
+    ({ response, url: finalUrl } = await fetchFollowingRedirects(requested, url =>
+        env.fetcher.fetch(url.href, {
+          method: "GET",
+          redirect: "manual",
+          headers: { "accept": WEB_FETCH_ACCEPT },
+          signal: abortController.signal,
+        })));
   } catch (err) {
-    if (
-      err instanceof Error &&
-      (err.name === "AbortError" || /abort/i.test(err.message))
-    ) {
+    if (abortController.signal.aborted) {
       throw new Error(`Fetch timed out after ${FETCH_TIMEOUT_MS}ms`, { cause: err });
     }
     throw err;
@@ -303,24 +372,17 @@ export async function webFetch(
     clearTimeout(timeoutId);
   }
 
-  // `response.url` is set by the runtime to the final URL after any redirects. Fall back
-  // to the original URL if it happens to be empty.
-  const finalUrl = response.url ? new URL(response.url) : parsed;
-  const contentType = response.headers.get("content-type") ?? "";
-
-  // Respect the Content-Signal header (https://contentsignals.org/). If the site
-  // explicitly sets `ai-input=no`, we must not feed its content to the AI agent.
-  if (contentSignalDenies(response, "ai-input")) {
-    try {
-      await response.body?.cancel();
-    } catch {
-      // Ignore.
-    }
-    throw new Error(
-      `The site at ${finalUrl} sets Content-Signal: ai-input=no, indicating that ` +
-        `it does not permit its content to be used as AI input.`,
-    );
+  const refused = response.headers.get(FETCH_REFUSED_HEADER);
+  if (refused !== null) {
+    const message = await response.text();
+    if (refused === "approval-requested") return { approvalMessage: message };
+    throw new Error(finalUrl.href === requested.href ? message
+        : `The site redirected to ${finalUrl.href}, which is not allowed: ${message}`);
   }
+  // The fetcher follows an approved URL's redirects itself.
+  finalUrl = new URL(response.headers.get(FETCH_URL_HEADER) ?? finalUrl);
+
+  const contentType = response.headers.get("content-type") ?? "";
 
   const { bytes, truncated } = await readBodyCapped(response, maxBytes);
 

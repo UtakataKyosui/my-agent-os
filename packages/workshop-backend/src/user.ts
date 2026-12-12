@@ -1,36 +1,191 @@
 import { RpcStub } from "capnweb";
-import { GadgetMetadataWithTimestamps, AiChatAuthorInfo, AiModelConfig, SUGGESTED_MODELS, CollaboratorRole, ConnectedAccountsSubscriber, ConnectedAccountsFilter, GatekeeperVendorFilter, GadgetMetadata, BlueprintMetadata, BlueprintLibrarySummary, BlueprintSource, BlueprintUserSummary, BLUEPRINT_SCREENSHOT_R2_PREFIX, GatekeeperVendorInfo, BlueprintOutput, OutputSummary, WorkpieceId, ListOutputsResult, AUTH_ERROR_CODES, createAuthError } from '@gadgets/workshop-shared/api';
-import { Gatekeeper, GatekeeperUser, GatekeeperUserVerifier, GatekeeperVendor, AccountDescription, VendorDescription, GatekeeperConnectCallback, SupportedResource, ResourceConfiguratorFrame, AppUiContext, GatekeeperUiFrame } from "@gadgets/workshop-shared/gatekeeper";
+import type { BoundHookInfo, ChatReadState, ChatTimelineHead, OutputsSubscriber, OwnBlueprintsSubscriber, UnreadStateScope, UnreadStateSubscriber, UserPreferences, UserPreferencesSubscriber, UserPreferencesUpdate, UserUnreadState, UnreadThread, UserUnreadSummary, WorkpieceId, WorkspaceHooks, WorkspaceHooksSubscriber, WorkspaceSummary, WorkspaceSummarySubscriber, WorkspaceUnreadSummary, WorkspacesSubscriber } from "@gadgets/workshop-shared/api";
+import type { WorkspaceListing } from "./workspace-listing.js";
+import { ADMIN_ACCESS_ERROR_CODES, ADMIN_GRANT_LIFETIME_SECONDS, FEEDBACK_REPORT_ERROR_CODES, MAX_PREFERENCES_SIZE, RECENT_THREADS_LIMIT, blueprintScreenshotUrl, createAdminAccessError, createFeedbackReportError, type AdminAccessGrant, type AdminUserView } from "@gadgets/workshop-shared/api";
+import { WorkspaceMetadataWithTimestamps, AiChatAuthorInfo, AiModelConfig, RedactedAiModelConfig, ModelKind, modelKind, CollaboratorRole, ConnectedAccountsSubscriber, ConnectedAccountsFilter, GatekeeperVendorFilter, BlueprintMetadata, BlueprintLibrarySummary, BlueprintSource, BlueprintUserSummary, BLUEPRINT_SCREENSHOT_R2_PREFIX, GatekeeperVendorInfo, OutputSummary, ListOutputsResult, AUTH_ERROR_CODES, createAuthError, ConnectFlowStart, validateCommitEmail, NotificationSubscriber, NotificationMute, UserNotification, type DeviceSessionHandoffStart, type WebPushSubscription } from '@gadgets/workshop-shared/api';
+import { ActionDescription, Gatekeeper, GatekeeperUser, GatekeeperUserVerifier, GatekeeperVendor, AccountDescription, VendorDescription, GatekeeperConnectCallback, ConnectHandoff, SupportedResource, ResourceConfiguratorFrame, AppUiContext, GatekeeperUiFrame, GatekeeperUserSelection, GatekeeperUserSelectionExchange, RedeemedGatekeeperUserSelection, getResourceTypeId, findResourceType } from "@gadgets/workshop-shared/gatekeeper";
 import { shouldAutoProvisionAccount, ambientGatekeeperMode } from "./provisioning-policy.js";
 import { CloudflareGatekeeperUser } from "@gadgets/workshop-shared/cloudflare-gatekeeper";
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
-import { createTypedStorage, collection } from "@gadgets/typed-storage";
+import { skipRpcValidation, validateRpc } from "capnweb-validate";
+import type { Singleton } from "@gadgets/typed-storage";
+import {
+  makeUserStorage, type BlueprintUserRecord, type CloudflareBilling, type ConnectedAccountRecord,
+  type GadgetRecord, type PendingConnectFlow, type PendingDeviceHandoffRecord,
+  type PendingHandoffRecord, type UserAiModelRecord, type UserStorage, type WorkspaceOutputEntry,
+  type ChatReadCursor,
+} from "./storage-schema/user-storage.js";
+import { chatKey, chatKeyPrefix } from "./storage-schema/overseer-storage.js";
+import { recordAnalytics } from "./analytics";
 import { createWorkshopLogger } from "./observability";
-import { getAiGatewayConfig } from "./ai-gateway.js";
+import { getGatewayModels, type GatewayModels } from "./ai-gateway.js";
 import { utcDayKey, nextUtcMidnightIso, DailyQuotaResult } from "./ai-gateway-billing/limits/config.js";
+import { isCloudflareLimitsEnabled } from "./ai-gateway-billing/config.js";
 import type { AdminSettings } from "./admin-settings.js";
-import { isReservedBlueprintKey, readBlueprintKvRecord } from "./blueprint-archive.js";
+import type { FeedbackReportsDurableObject } from "./feedback-reports.js";
+import { deleteBlueprintContent } from "./blueprint-archive.js";
+import { isReservedBlueprintKey, readBlueprintKvRecord } from "./storage-schema/blueprints-kv.js";
 import { filterEnabledResources, isResourceDisabled, readAdminConfig } from "./admin-config.js";
+import { adminAccessPolicy, feedbackReportsEnabled, namedUser } from "./admin-access.js";
+import { isAdminGrantLive, isAdminGrantPrunable, newAdminGrant } from "./admin-grants.js";
 import { buildGatekeeperVendorMap } from "./auth/auth-vendors.js";
+import { CONNECT_FLOW_LIFETIME_MS, handoffTargetOrigin, hashPresentedSecret, hashSecret, newSecretToken, PENDING_HANDOFF_LIFETIME_MS } from "./connect-handoff.js";
+import {
+  authorizeDevice, deliver, deliverBadge, registerAuthorizedDevice, registerDevice,
+} from "./notification-service.js";
+import {
+  DEVICE_HANDOFF_LIFETIME_MS, isDeviceHandoffState, sealDeviceSessionHandoff,
+  type DeviceSessionCredential, type DeviceSessionHandoff,
+} from "./auth/device-session-handoff.js";
+import { DIRECTORY_ACTIVITY_INTERVAL_MS, type UserDirectoryActivity } from "./user-directory.js";
+import type { AdminViewTerms } from "./admin-access.js";
+import { openAdminUserView } from "./admin-user-view.js";
+import { UserSubscriptions } from "./user-subscriptions.js";
 
 const logger = createWorkshopLogger("workshop.user");
 
 // How many workspaces one Outputs catch-up pass examines, bounding the Durable Objects a single
-// listOutputs() call wakes and how long it waits. The client calls again until catch-up is done.
+// pass wakes and how long it waits. The caller asks for the next page until catch-up is done.
 const OUTPUTS_BACKFILL_PAGE = 16;
 
-type ConnectedAccountRecord = {
-  id: number;
-  account: Fetcher<GatekeeperUser>;
-  description: AccountDescription;
-  vendorId: string;   // Derived from the GATEKEEPER_ binding name (e.g. "google", "email").
-  credentialExpiresAt?: Date;    // When credentials are expected to expire, if known.
-  credentialsExpired?: boolean;  // Set true by async notification from gatekeeper.
-  // True if the Workshop created this account automatically via GatekeeperVendor.createAccount()
-  // (no OAuth flow), rather than the user connecting it. Such accounts are protected from manual
-  // disconnect, since deleting one permanently destroys the user's data in that gatekeeper.
-  autoProvisioned?: boolean;
+const NOTIFICATION_RETRY_LIFETIME_MS = 10 * 60_000;
+const NOTIFICATION_ATTEMPT_TIMEOUT_MS = 15_000;
+
+// Carries only failed destinations back to the local outbox; successful devices leave the retry set.
+class NotificationDeliveryError extends Error {
+  constructor(readonly failedSubscriptions: string[], cause: unknown) {
+    super(cause instanceof Error ? cause.message : "Notification delivery failed.", {cause});
+  }
+}
+
+// How many notification-service calls (device authorizations and registrations) one user may make
+// per minute; see #countNotificationServiceCall().
+const NOTIFICATION_SERVICE_CALLS_PER_MINUTE = 20;
+
+// A user's notifications go to at most this many of their phones and as many browsers, the most
+// recently registered of each kind, as the service keeps that many of each.
+const NOTIFICATION_DEVICES_PER_KIND = 10;
+
+/** Server-enforced lifetime of a Workshop session issued to a native device. */
+export const DEVICE_SESSION_LIFETIME_MS = 30 * 24 * 60 * 60_000;
+
+/**
+ * A workspace's update about one chat, sent to `messageArrived()`. It may cover several changes
+ * made since the last update. It carries the chat's current state rather than a diff, so receiving
+ * it twice is harmless. "Sequence" and "visible sequence" are as described on `ChatReadCursor`.
+ */
+export type ChatMessageProgress = {
+  /** Skip alerts at or before the user's first enrollment, without clearing queued approvals. */
+  notificationBaseline?: number;
+  /** Participation default for new chats. Absent on existing chats, which stay subscribed by default. */
+  hasParticipated?: boolean;
+  /** Whether this is enrolled fanout, rather than a one-off approval. Absent on legacy chats. */
+  fanoutEnrolled?: boolean;
+  /** The chat's current title and latest-message preview, for the inbox. */
+  head: ChatTimelineHead;
+  /**
+   * When the chat's head last changed in the workspace (OverseerImpl.chatHeadUpdatedAt()): its
+   * `lastActive` time, or a later change of its working or waiting state. Decides which of
+   * two updates with the same latest message (e.g. from before and after a rename) is newer.
+   */
+  headUpdatedAt: Date;
+  /**
+   * Visible sequence of the chat's latest message: the total that unread counts are computed from.
+   * An update older than one already received never lowers it.
+   */
+  latestVisibleSequence: number;
+  /**
+   * Profile ID of the latest visible message's author, if it's a person rather than the agent. If
+   * the user wrote that message themselves while caught up, it doesn't count as unread for them.
+   */
+  latestMessageAuthorId?: string;
+  /**
+   * Sequence of the earliest new message or notification this update covers. For a user who has no
+   * read state for the chat yet, everything before it counts as read and already notified. Absent
+   * if only the chat's details (e.g. its title) changed.
+   */
+  firstMessageSequence?: number;
+  /** Visible sequence of the earliest new visible message this update covers, if any. */
+  firstVisibleSequence?: number;
+  /**
+   * Set for someone not enrolled for the chat's messages (see `fanoutEnrolled`) when only its
+   * working or waiting state changed: of `head`, only that state and the title apply, on the
+   * latest message the user was last sent, which their read positions are paired with. Carries
+   * no positions: `latestVisibleSequence` is 0, and neither first sequence is set.
+   */
+  statusOnly?: true;
+  /**
+   * Notifications for this user that this update covers. The User DO queues them for delivery; the
+   * workspace won't send them again once this call succeeds.
+   */
+  notifications: {
+    /** Stable event ID shared by retries and delivery attempts. */
+    id: string;
+    /** Whether the task finished or needs permission. */
+    kind: UserNotification["kind"];
+    /** Chat title included in this update. */
+    chatTitle: string;
+    /** Timeline sequence where the event happened. */
+    sequence: number;
+  }[];
 };
+
+// `held`, the head a user holds of a chat, taking only the title and the working and waiting
+// state from its head `current` (see ChatMessageProgress.statusOnly).
+function withHeadState(held: ChatTimelineHead, current: ChatTimelineHead): ChatTimelineHead {
+  let {working: _working, waiting: _waiting, ...message} = held;
+  let {chatTitle, working, waiting} = current;
+  return {...message, chatTitle, ...(working && {working}), ...(waiting && {waiting})};
+}
+
+/**
+ * A new read position for one chat, sent by a workspace to `applyReadHorizon()` when the user marks
+ * the chat read or unread there. The workspace has already checked the user's access and converted
+ * the client's sequence number into a visible sequence. "Sequence" and "visible sequence" are as
+ * described on `ChatReadCursor`.
+ */
+export type ChatReadPosition = {
+  /** Participation default for new chats. Absent on existing chats, which stay subscribed by default. */
+  hasParticipated?: boolean;
+  /** The chat's current title and latest-message preview. */
+  head: ChatTimelineHead;
+  /** Workspace metadata time used to order otherwise identical heads. */
+  headUpdatedAt: Date;
+  /** Visible sequence of the chat's latest message. */
+  latestVisibleSequence: number;
+  /** Sequence of the last record to count as read, inclusive. */
+  readThroughSequence: number;
+  /** The same read position, as a visible sequence. */
+  readThroughVisibleSequence: number;
+  /**
+   * Sequence through which notifications count as already handled. Used only if the user has no
+   * read state for this chat yet, so that notifications from before unread tracking began are
+   * never sent.
+   */
+  notificationBaseline: number;
+};
+
+/** Captured chat state sent on shared-workspace admission to initialize read and alert horizons. */
+export type ChatAdmissionBaseline = {
+  /** Participation default for new chats. Absent on existing chats, which stay subscribed by default. */
+  hasParticipated?: boolean;
+  /** The chat's ID within the workspace. */
+  chatId: number;
+  /** Earlier notifications, through this timeline sequence, are already handled. */
+  notifiedThroughSequence: number;
+  /** Visible position to count as read on first admission. */
+  readThroughVisibleSequence?: number;
+  /** Captured title and latest-message preview, if the chat still exists. */
+  head?: ChatTimelineHead;
+  /** Workspace metadata time used to order this captured head. */
+  headUpdatedAt?: Date;
+};
+
+/**
+ * How long a user selection ticket (GatekeeperUserSelection) remains
+ * redeemable.
+ */
+export const GATEKEEPER_USER_SELECTION_LIFETIME_MS = 30 * 60 * 1000;
 
 /**
  * Metadata about an auto-provisioned account that provides an agent singleton and/or a management UI.
@@ -52,7 +207,10 @@ export type ProvidedAccountInfo = {
 // shape keeps the methods' declared return types (e.g. createAccount's Fetcher<GatekeeperUser>)
 // usable directly, the way the runtime stub actually behaves.
 type AccountCreatorStub = Required<Pick<GatekeeperVendor, "createAccount">>;
+type ResourceCreatorStub = Required<Pick<GatekeeperVendor, "createResource">>;
 type SingletonAccountStub = Required<Pick<GatekeeperUser, "getSingletonGatekeeperClass" | "startAppUi">>;
+type CreationConfiguratorStub = Required<Pick<GatekeeperUser, "startCreationConfigurator">>;
+type FileSaverStub = Required<Pick<GatekeeperUser, "saveFile">>;
 
 function areCredentialsValid(record: ConnectedAccountRecord): boolean {
   if (record.credentialsExpired) return false;
@@ -66,9 +224,51 @@ function areCredentialsValid(record: ConnectedAccountRecord): boolean {
  */
 export const CLOUDFLARE_VENDOR_ID = "cloudflare";
 
-export type UserAiModelRecord = {
-  profile: AiChatAuthorInfo;
-  config: AiModelConfig;
+const withholdSecret = (secret: string) => secret === "" ? "" : null;
+
+/** Withholds the non-empty secrets of `config`, for returning it to a client. */
+function redactModelConfig(config: AiModelConfig): RedactedAiModelConfig {
+  let {apiToken, extraHeaders, ...rest} = config;
+  return {
+    ...rest,
+    apiToken: withholdSecret(apiToken),
+    ...(extraHeaders && {extraHeaders: Object.fromEntries(
+        Object.entries(extraHeaders).map(([name, value]) => [name, withholdSecret(value)]))}),
+  };
+}
+
+/**
+ * Fills in the `null` secrets of `config` from `source`, throwing if `source` is absent or doesn't
+ * hold them. Secrets only carry over to the endpoint they were configured for: otherwise a client
+ * could point the model at its own server and receive them.
+ */
+function resolveWithheldSecrets(
+    config: RedactedAiModelConfig, source?: AiModelConfig): AiModelConfig {
+  let resolve = (secret: string | null, stored: string | undefined, what: string) => {
+    if (secret !== null) return secret;
+    if (!source) {
+      throw new Error(`A value for ${what} is required.`);
+    }
+    if (source.provider !== config.provider || (source.apiUrl ?? "") !== (config.apiUrl ?? "")) {
+      throw new Error(`Please re-enter ${what}, since the provider or API URL changed.`);
+    }
+    if (stored === undefined) {
+      throw new Error(`There is no stored ${what} to keep.`);
+    }
+    return stored;
+  };
+
+  let storedHeader = (name: string) => source?.extraHeaders && Object.hasOwn(source.extraHeaders, name)
+      ? source.extraHeaders[name] : undefined;
+
+  let {apiToken, extraHeaders, ...rest} = config;
+  return {
+    ...rest,
+    apiToken: resolve(apiToken, source?.apiToken, "the API token"),
+    ...(extraHeaders && {extraHeaders: Object.fromEntries(
+        Object.entries(extraHeaders).map(([name, value]) =>
+            [name, resolve(value, storedHeader(name), `the value of header "${name}"`)]))}),
+  };
 }
 
 export type UserChatContext = {
@@ -77,69 +277,16 @@ export type UserChatContext = {
   quickModel?: AiModelConfig;
 }
 
-type LoginSessionRecord = {
-  tokenId: string,  // sha256 hash of token, hex-formatted
-  created: Date,
-}
-
-// Blueprint record stored in the user's `blueprints` collection.
-type BlueprintUserRecord = {
-  id: string;
-  metadata: BlueprintMetadata;
-  gadgetId?: string;
-  // Source of truth for whether the blueprint is featured deployment-wide.
-  featured?: boolean;
-};
-
-type LibraryBlueprintRecord = {
-  id: string;
-  metadata: BlueprintMetadata;
-  addedAt: Date;
-  uploaded: boolean;
-};
-
-type GadgetRecord = GadgetMetadata & {
-  created: Date;
-  lastActive?: Date;  // if missing, gadget is provisional
-  // If we're not the gadget owner (it was shared with us), `owner` is set (inherited from
-  // GadgetMetadata).
-};
-
-function isFullyCreated(g: GadgetRecord): g is GadgetMetadataWithTimestamps {
+function isFullyCreated(g: GadgetRecord): g is GadgetRecord & {lastActive: Date} {
   return g.lastActive !== undefined;
 }
 
-/**
- * One output of a workspace, as pushed into a user's output index by the Overseer that owns it
- * (see `syncWorkspaceOutputs()`). Carries only what the workspace itself knows: its title,
- * activity time and ownership are joined in from the `gadgets` collection on read, so they can't
- * go stale here.
- */
-export type WorkspaceOutputEntry = {
-  workpieceId: WorkpieceId;
-  title: string;
-  created: Date;
-
-  /** The format the gadget was built as, if it was instantiated from a blueprint declaring one. */
-  output?: BlueprintOutput;
-};
-
-type OutputRecord = WorkspaceOutputEntry & {
-  // The workspace containing this output (an Overseer DO id).
-  workspaceId: string;
-};
-
-// AI Gateway billing state for the optional top-up flow: which Cloudflare account to bill and a
-// cached credit balance. The OAuth tokens themselves live in the connected Cloudflare *gatekeeper*
-// account (vendorId "cloudflare"); billing reads a usable token from there via getUsableAccessToken.
-type CloudflareBilling = {
-  // Selected account, once chosen (auto-selected when the grant sees exactly one).
-  accountId?: string;
-  accountName?: string;
-  // Cached credit balance (USD) and when it was last fetched (unix ms).
-  creditsRemaining?: number | null;
-  creditsUpdatedAt?: number;
-};
+function workspaceListing(record: GadgetRecord): WorkspaceMetadataWithTimestamps | null {
+  if (!isFullyCreated(record)) return null;
+  if (!("chatSeedPending" in record)) return record;
+  let {chatSeedPending: _seed, ...listing} = record;
+  return listing;
+}
 
 function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
   if (a.length != b.length) {
@@ -153,79 +300,6 @@ function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
 
   return result === 0;
 }
-
-function makeUserStorage(storage: DurableObjectStorage) {
-  return createTypedStorage(storage, {
-    collections: {
-      aiModels: collection<UserAiModelRecord>()({
-        primaryKey: record => record.profile.id,
-      }),
-      gadgets: collection<GadgetRecord>()({
-        primaryKey: "id"
-      }),
-      connectedAccounts: collection<ConnectedAccountRecord>()({
-        primaryKey: "id"
-      }),
-      sessions: collection<LoginSessionRecord>()({
-        primaryKey: "tokenId",
-      }),
-      blueprints: collection<BlueprintUserRecord>()({
-        primaryKey: "id",
-      }),
-      libraryBlueprints: collection<LibraryBlueprintRecord>()({
-        primaryKey: "id",
-      }),
-      // Outputs of every workspace in `gadgets`, mirrored here by each workspace's Overseer so the
-      // Outputs page is one cheap read of the user's own DO. Entries are meaningful only while the
-      // corresponding `gadgets` record exists; `syncWorkspaceOutputs()` and the `gadgets` deletion
-      // paths keep the two in step.
-      outputs: collection<OutputRecord>()({
-        primaryKey: record => `${record.workspaceId}:${record.workpieceId}`,
-        nonUniqueIndexes: {
-          byWorkspace(record: OutputRecord) { return record.workspaceId; },
-        },
-      }),
-    },
-    singletons: {
-      // AI Gateway billing state (selected account + cached balance) for the optional top-up flow;
-      // null until a Cloudflare account is connected and resolved.
-      cloudflareBilling: <CloudflareBilling | null>null,
-
-      created: false,
-      profile: <AiChatAuthorInfo>{
-        type: "user",
-        name: "User",
-        id: "user@example.com",
-      },
-      quickModel: <string | null>null,
-      preferredModel: <string | null>null,
-      onboardingCompleted: false,
-
-      // Set once the user's pre-existing workspaces have been asked to populate the outputs index
-      // (see #backfillOutputs()). Workspaces created since push on their own.
-      outputsBackfilled: false,
-
-      // How far that catch-up has got: the last workspace id examined. The sweep runs a page at a
-      // time and resumes here on the next visit.
-      outputsBackfillCursor: "",
-
-      nextAccountId: 0,
-      pinnedBlueprints: <string[]>[],
-
-      // Per-user free-tier daily LLM-call counter (only used when ENABLE_CLOUDFLARE_LIMITS is on).
-      // Stores the current UTC day and the calls made that day; a stale `day` implicitly resets the
-      // count. Folds the former standalone RateLimitDO into the user object.
-      dailyLlmCount: <{ day: string; count: number } | null>null,
-
-      // `passwordHash` value as passed to `login()`, but with an extra round of SHA-256 applied.
-      //
-      // null = password disabled (e.g. because some other auth mechanism is used)
-      passwordHashHash: <Uint8Array | null>null,
-    }
-  });
-}
-
-type UserStorage = ReturnType<typeof makeUserStorage>;
 
 function unavailableGatekeeperVendorInfo(id: string): GatekeeperVendorInfo {
   return {
@@ -283,22 +357,139 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
   private storage: UserStorage;
   private vendors: Map<string, Service<GatekeeperVendor>>;
   private adminSettings: DurableObjectNamespace<AdminSettings>;
+  // The deployment's feedback reports, which show the grant their reporter gives with one.
+  private feedbackReports: DurableObjectNamespace<FeedbackReportsDurableObject>;
+  #notificationSubscribers = new UserSubscriptions<NotificationSubscriber>(this.ctx);
+  // The current minute of notification-service calls: when it began, and the calls made in it.
+  #notificationCallWindowStart = -Infinity;
+  #notificationCallsInWindow = 0;
+  // The latest registration with the notification service; the next one waits for it to settle.
+  #notificationRegistration: Promise<unknown> = Promise.resolve();
+  #unreadSubscribers = new UserSubscriptions<UnreadStateSubscriber, UnreadStateScope>(this.ctx);
+  #summarySubscribers = new UserSubscriptions<WorkspaceSummarySubscriber>(this.ctx);
+  #hookSubscribers = new UserSubscriptions<WorkspaceHooksSubscriber>(this.ctx);
+  #outputSubscribers = new UserSubscriptions<OutputsSubscriber>(this.ctx);
+  // A live push (even an empty one) supersedes an index read that is still in flight.
+  #pendingOutputBackfills = new Set<string>();
+  // The subscriptions' catch-up, run once however many subscribe while it runs.
+  #outputsBackfill?: Promise<void>;
+  // The page of the outputs catch-up being read, shared by every caller that asks meanwhile.
+  #outputsBackfillPage?: Promise<boolean>;
+  #ownBlueprintSubscribers = new UserSubscriptions<OwnBlueprintsSubscriber>(this.ctx);
+  #preferenceSubscribers = new UserSubscriptions<UserPreferencesSubscriber>(this.ctx);
+  #workspacesSubscribers = new UserSubscriptions<WorkspacesSubscriber>(this.ctx);
+  #appDiscovery = new Map<number, Promise<void>>();
 
   constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
     super(ctx, env);
 
-    // Migrate data created prior to the minions -> gadgets rename.
-    // TODO(cleanup): Eventually remove this, very few people ever used it as "minions".
-    for (let [key, value] of Array.from(ctx.storage.kv.list({prefix: "minions:"}))) {
-      let newKey = "gadgets:" + key.slice("minions:".length);
-      ctx.storage.kv.put(newKey, value);
-      ctx.storage.kv.delete(key);
-    }
-
     this.storage = makeUserStorage(ctx.storage);
+    for (let cursor of this.storage.chatReadCursors.list()) {
+      this.#readCursors.set(`${cursor.workspaceId}:${cursor.chatId}`, cursor);
+    }
+    this.storage.chatReadCursors.subscribe({
+      add: cursor => { this.#readCursors.set(`${cursor.workspaceId}:${cursor.chatId}`, cursor); },
+      update: (_old, cursor) => { this.#readCursors.set(`${cursor.workspaceId}:${cursor.chatId}`, cursor); },
+      remove: cursor => { this.#readCursors.delete(`${cursor.workspaceId}:${cursor.chatId}`); },
+    });
+    // Only headers/counts are cached. The queue's durable rows remain the source of work.
+    const queued = (workspaceId: string, chatId: number, delta: number) => {
+      let key = `${workspaceId}:${chatId}`;
+      let count = (this.#notificationChats.get(key)?.count ?? 0) + delta;
+      if (count) this.#notificationChats.set(key, {workspaceId, chatId, count});
+      else this.#notificationChats.delete(key);
+    };
+    for (let event of this.storage.notificationOutbox.list()) queued(event.workspaceId, event.chatId, 1);
+    this.storage.notificationOutbox.subscribe({
+      add: event => queued(event.workspaceId, event.chatId, 1),
+      update: () => {},
+      remove: event => queued(event.workspaceId, event.chatId, -1),
+    });
+    for (let listing of this.storage.gadgets.list()) {
+      if (listing.role !== "use") this.#unreadWorkspaces.set(listing.id, new AbortController());
+    }
+    this.storage.gadgets.subscribe({
+      add: listing => {
+        if (listing.role !== "use") this.#unreadWorkspaces.set(listing.id, new AbortController());
+        this.#workspaceListingChanged(undefined, listing);
+        if (isFullyCreated(listing)) this.#workspaceOutputsChanged(listing.id);
+      },
+      update: (old, listing) => {
+        this.#workspaceListingChanged(old, listing);
+        if (listing.role === "use") {
+          this.#unreadWorkspaces.get(listing.id)?.abort();
+          this.#unreadWorkspaces.delete(listing.id);
+          this.#dropWorkspaceSummary(listing.id);
+        }
+        if (this.#outputSubscribers.size) {
+          let created = isFullyCreated(listing);
+          if (created !== isFullyCreated(old) || (created && (old.title !== listing.title ||
+              old.role !== listing.role || old.lastActive?.getTime() !== listing.lastActive?.getTime() ||
+              JSON.stringify(old.owner) !== JSON.stringify(listing.owner)))) {
+            this.#workspaceOutputsChanged(listing.id);
+          }
+        }
+        if (listing.role !== "use" && !this.#unreadWorkspaces.has(listing.id)) this.#unreadWorkspaces.set(listing.id, new AbortController());
+      },
+      remove: listing => {
+        this.#workspaceListingChanged(listing, undefined);
+        this.#unreadWorkspaces.get(listing.id)?.abort();
+        this.#unreadWorkspaces.delete(listing.id);
+        this.#dropWorkspaceSummary(listing.id);
+        this.storage.listingRevs.delete(listing.id);
+        this.#workspaceOutputsChanged(listing.id);
+      },
+    });
+    this.#initializeBlueprintTracking();
     this.adminSettings = this.ctx.exports.AdminSettings;
+    this.feedbackReports = this.ctx.exports.FeedbackReportsDurableObject;
 
     this.vendors = buildGatekeeperVendorMap(env);
+    if (this.#notificationChats.size) {
+      this.ctx.waitUntil((async () => {
+        if (await this.ctx.storage.getAlarm() === null) await this.#armExpirySweep();
+        await this.#deliverNotifications();
+      })().catch(error => {
+        logger.warn("unread recovery deferred", {event: "chat.unread.recovery.deferred", error});
+      }));
+    }
+  }
+
+  // Mirrors the profile into the deployment-wide user directory, with when the
+  // account was created and, when `session` says a session is starting, its
+  // start, at most once per DIRECTORY_ACTIVITY_INTERVAL_MS. Best-effort and
+  // does not block the caller. The `syncUser` call opens this DO's input gate,
+  // so a rename can start a second sync while one is in flight, and the two can
+  // reach the directory in either order. Each sync carries its `profileRev` and
+  // the directory keeps the highest, and it keeps the latest login time it is
+  // sent: the profile converges by revision and the login time by maximum, so
+  // neither needs ordering here. `directoryRev` and `directoryLoginAt` only
+  // advance, and a failed sync leaves both behind so the next session retries.
+  #syncDirectory(session: boolean): void {
+    const rev = this.storage.profileRev.get();
+    const now = Date.now();
+    const reportLogin =
+        session && now - this.storage.directoryLoginAt.get() >= DIRECTORY_ACTIVITY_INTERVAL_MS;
+    if (rev === this.storage.directoryRev.get() && !reportLogin) return;
+    const profile = this.storage.profile.get();
+    const createdAt = this.storage.createdAt.get();
+    const activity: UserDirectoryActivity = {
+      ...createdAt && { created: createdAt },
+      ...reportLogin && { lastLogin: new Date(now) },
+    };
+    this.ctx.exports.UserDirectoryDurableObject.getByName("")
+        .syncUser({ id: profile.id, name: profile.name }, rev, activity)
+        .then(() => {
+          if (rev > this.storage.directoryRev.get()) this.storage.directoryRev.put(rev);
+          if (reportLogin && now > this.storage.directoryLoginAt.get()) {
+            this.storage.directoryLoginAt.put(now);
+          }
+        }, (error: unknown) => {
+          logger.warn("failed to sync user directory record", {
+            event: "user.directory.sync.failed",
+            error,
+          });
+        });
   }
 
   async authenticate(token: string): Promise<void> {
@@ -316,6 +507,16 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     if (!session) {
       throw createAuthError(AUTH_ERROR_CODES.invalidSessionToken);
     }
+    const now = Date.now();
+    if ((session.expiresAt && session.expiresAt.getTime() <= now) ||
+        (session.pendingUntil && session.pendingUntil.getTime() <= now)) {
+      this.storage.sessions.delete(tokenId);
+      throw createAuthError(AUTH_ERROR_CODES.invalidSessionToken);
+    }
+    if (session.pendingUntil) {
+      throw createAuthError(AUTH_ERROR_CODES.invalidSessionToken);
+    }
+    this.#syncDirectory(true);
   }
 
   /**
@@ -324,31 +525,129 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
    * existing users can still sign in.
    */
   async authenticateFromCfAccess(email: string, allowCreate: boolean): Promise<boolean> {
-    if (!this.storage.created.get()) {
+    const isNew = !this.storage.created.get();
+    if (isNew) {
       if (!allowCreate) {
         throw new Error("New sign-ups are currently disabled on this deployment.");
       }
       // Create on first use.
       this.storage.created.put(true);
+      this.storage.createdAt.put(new Date());
       this.storage.profile.put({
         type: "user",
         name: email.split("@")[0],
         id: email,
       });
-      return true;
     }
-
-    return false;
+    this.#syncDirectory(true);
+    return isNew;
   }
 
-  async #newSessionToken(): Promise<string> {
-    let sessionToken = new Uint8Array(32);
-    crypto.getRandomValues(sessionToken);
+  async #newSessionToken(options: { expiresAt?: Date; pendingUntil?: Date } = {}): Promise<string> {
+    let { secret, hash: tokenId } = await newSecretToken();
+    this.storage.sessions.put({ tokenId, created: new Date(), ...options });
+    return secret.toBase64();
+  }
 
-    let tokenId = new Uint8Array(await crypto.subtle.digest('SHA-256', sessionToken)).toHex();
-    this.storage.sessions.put({ tokenId, created: new Date() });
+  /**
+   * Stage an idempotent, single-use transfer without returning encrypted credentials to page
+   * JavaScript. A Workshop session remains inactive until the HTTPS callback consumes the record;
+   * an Access token is already bounded by its JWT expiry and is stored only inside `handoff`.
+   */
+  async stageDeviceSessionHandoff(publicKey: string, state: string, accessJwt?: string)
+      : Promise<DeviceSessionHandoffStart> {
+    if (!this.storage.created.get()) {
+      throw createAuthError(AUTH_ERROR_CODES.invalidSessionToken);
+    }
+    if (!isDeviceHandoffState(state)) throw new Error("Invalid device sign-in state.");
+    const stateHash = await hashSecret(new TextEncoder().encode(state));
+    const existing = this.storage.pendingDeviceHandoffs.get(stateHash);
+    if (existing && existing.expiresAt.getTime() > Date.now()) {
+      if (existing.publicKey !== publicKey) {
+        throw new Error("This device sign-in state is already bound to another key.");
+      }
+      // Reissue only the one-use ticket; a retry must not mint another credential or session.
+      const { secret, hash: ticketHash } = await newSecretToken();
+      this.storage.pendingDeviceHandoffs.put({ ...existing, ticketHash });
+      return { userDoId: this.ctx.id.toString(), ticket: secret.toHex() };
+    }
+    if (existing) this.#dropPendingDeviceHandoff(existing);
 
-    return sessionToken.toBase64();
+    const { secret: ticket, hash: ticketHash } = await newSecretToken();
+    const now = Date.now();
+    const handoffExpiresAt = now + DEVICE_HANDOFF_LIFETIME_MS;
+    let credential: DeviceSessionCredential;
+    let sessionTokenId: string | undefined;
+    let deviceSessionExpiresAt: number | undefined;
+    if (accessJwt) {
+      credential = { kind: "cloudflare-access", token: accessJwt };
+    } else {
+      const { secret, hash } = await newSecretToken();
+      sessionTokenId = hash;
+      deviceSessionExpiresAt = now + DEVICE_SESSION_LIFETIME_MS;
+      credential = {
+        kind: "workshop",
+        token: `${this.storage.profile.get().id}:${secret.toBase64()}`,
+        expiresAt: deviceSessionExpiresAt,
+      };
+    }
+    const handoff = await sealDeviceSessionHandoff(
+        publicKey, state, credential, handoffExpiresAt);
+    if (sessionTokenId && deviceSessionExpiresAt) {
+      this.storage.sessions.put({
+        tokenId: sessionTokenId,
+        created: new Date(now),
+        expiresAt: new Date(deviceSessionExpiresAt),
+        pendingUntil: new Date(handoffExpiresAt),
+      });
+    }
+    this.storage.pendingDeviceHandoffs.put({
+      stateHash,
+      ticketHash,
+      publicKey,
+      handoff,
+      expiresAt: new Date(handoffExpiresAt),
+      sessionTokenId,
+    });
+    await this.#armExpirySweep();
+    logger.info("device session handoff staged", {
+      event: "auth.device_handoff.staged",
+      credentialKind: credential.kind,
+    });
+    return { userDoId: this.ctx.id.toString(), ticket: ticket.toHex() };
+  }
+
+  /** Consume a staged handoff once and activate its pending Workshop device session, if any. */
+  async consumeDeviceSessionHandoff(state: string, ticket: string): Promise<DeviceSessionHandoff | null> {
+    if (!isDeviceHandoffState(state)) return null;
+    const presentedHash = hashPresentedSecret(ticket);
+    if (!presentedHash) return null;
+    const stateHash = await hashSecret(new TextEncoder().encode(state));
+    const pending = this.storage.pendingDeviceHandoffs.get(stateHash);
+    if (!pending) return null;
+    if (pending.expiresAt.getTime() <= Date.now()) {
+      this.#dropPendingDeviceHandoff(pending);
+      await this.#armExpirySweep();
+      return null;
+    }
+    if (pending.ticketHash !== await presentedHash) return null;
+    this.storage.pendingDeviceHandoffs.delete(stateHash);
+    if (pending.sessionTokenId) {
+      const session = this.storage.sessions.get(pending.sessionTokenId);
+      if (!session || !session.pendingUntil || session.pendingUntil.getTime() <= Date.now()) {
+        if (session) this.storage.sessions.delete(pending.sessionTokenId);
+        await this.#armExpirySweep();
+        return null;
+      }
+      const { pendingUntil: _pendingUntil, ...active } = session;
+      this.storage.sessions.put(active);
+    }
+    await this.#armExpirySweep();
+    logger.info("device session handoff consumed", {
+      event: "auth.device_handoff.consumed",
+      credentialKind: pending.sessionTokenId ? "workshop" : "cloudflare-access",
+    });
+    return pending.handoff;
   }
 
   async login(passwordHash: Uint8Array): Promise<string | null> {
@@ -372,21 +671,8 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
       return null;
     }
 
-    // Do a little migration here for old data.
-    // TODO(soon): Delete this.
-    for (let gadget of Array.from(this.storage.gadgets.list())) {
-      if (!gadget.created || !gadget.lastActive) {
-        if (!gadget.created) {
-          gadget.created = new Date("2026-01-01");
-        }
-        if (!gadget.lastActive) {
-          gadget.lastActive = new Date("2026-01-01");;
-        }
-        this.storage.gadgets.put(gadget);
-      }
-    }
-
     this.storage.created.put(true);
+    this.storage.createdAt.put(new Date());
     this.storage.profile.put({
       type: "user",
       name: displayName,
@@ -417,18 +703,663 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     if (!this.storage.created.get()) {
       if (!allowCreate) return null;
       this.storage.created.put(true);
+      this.storage.createdAt.put(new Date());
       this.storage.profile.put({
         type: "user",
         name: email.split("@")[0],
         id: email,
       });
+      recordAnalytics(this.ctx, this.env, {
+        event_name: "account_created",
+        user_id: this.ctx.id.toString(),
+        source: "gatekeeper",
+      });
     }
+    recordAnalytics(this.ctx, this.env, {
+      event_name: "user_authenticated",
+      user_id: this.ctx.id.toString(),
+      source: "gatekeeper",
+    });
     return this.#newSessionToken();
   }
 
   /** Whether this account has a password set (false for gatekeeper sign-in accounts). */
   async hasPasswordLogin(): Promise<boolean> {
     return this.storage.passwordHashHash.get() !== null;
+  }
+
+  /** Vouch for this authenticated user using the installation's registered signing identity. */
+  async authorizeNotificationDevice(): Promise<string> {
+    this.#countNotificationServiceCall();
+    return authorizeDevice(this.env, this.#notificationSubject);
+  }
+
+  /**
+   * Exchange a native app's one-time device registration, or a browser's Web Push subscription,
+   * for that device's push subscription.
+   */
+  async registerNotificationDevice(registration: string | WebPushSubscription): Promise<void> {
+    this.#countNotificationServiceCall();
+    let store = typeof registration === "string"
+        ? this.storage.phoneNotificationSubscriptions
+        : this.storage.browserNotificationSubscriptions;
+    await this.#registerNotificationSubscription(
+        store, () => registerDevice(this.env, registration, this.#notificationSubject));
+  }
+
+  /** Exchange a CFOS-authorized native registration under this User DO's central subject. */
+  async registerAuthorizedNotificationDevice(deviceRegistrationId: string): Promise<void> {
+    this.#countNotificationServiceCall();
+    await this.#registerNotificationSubscription(this.storage.phoneNotificationSubscriptions,
+        () => registerAuthorizedDevice(this.env, deviceRegistrationId, this.#notificationSubject));
+  }
+
+  // Counts one signed request to the notification service, throwing past
+  // NOTIFICATION_SERVICE_CALLS_PER_MINUTE in a minute-long window so the caller signs and sends
+  // nothing. Each request touches this installation's records at the central service, which all its
+  // users share, so one user's loop would make them hot for the whole installation. The check and
+  // the increment run before any await, so concurrent calls can't race past the limit. The count is
+  // kept in memory, so a reset forgets at most one window.
+  #countNotificationServiceCall(): void {
+    let now = Date.now();
+    if (now - this.#notificationCallWindowStart >= 60_000) {
+      this.#notificationCallWindowStart = now;
+      this.#notificationCallsInWindow = 0;
+    }
+    if (++this.#notificationCallsInWindow > NOTIFICATION_SERVICE_CALLS_PER_MINUTE) {
+      throw new Error("Too many notification requests. Try again in a minute.");
+    }
+  }
+
+  get #notificationSubject(): string {
+    return this.ctx.id.toString();
+  }
+
+  // Registers one device at a time, so `store` lists them in the order the service received them,
+  // and keeps the latest NOTIFICATION_DEVICES_PER_KIND. That bounds each notification's fan-out: a
+  // device the service evicted would otherwise stay until a push to it was refused as dead, so a
+  // registration loop could pile up devices to push to. It mirrors the service's caps but isn't
+  // authoritative, so a live device can still be dropped (see docs/notifications.md).
+  #registerNotificationSubscription(
+      store: Singleton<Record<string, string>>,
+      register: () => ReturnType<typeof registerDevice>): Promise<void> {
+    let registered = this.#notificationRegistration.then(async () => {
+      let { deviceKey, subscriptionId } = await register();
+      let others = Object.entries(store.get()).filter(([key]) => key !== deviceKey);
+      store.put(Object.fromEntries(
+          [...others, [deviceKey, subscriptionId]].slice(-NOTIFICATION_DEVICES_PER_KIND)));
+      if (store === this.storage.phoneNotificationSubscriptions) this.#queueBadge(true);
+    });
+    this.#notificationRegistration = registered.catch(() => {});
+    return registered;
+  }
+
+  /** Subscribe an authenticated client, including background listeners, to live notifications. */
+  async subscribeToNotifications(
+      subscriber: RpcStub<NotificationSubscriber>): Promise<RpcStub<{}>> {
+    return this.#notificationSubscribers.add(subscriber, null);
+  }
+
+  /** See `AuthenticatedApi.setWorkspaceNotificationMute()`. */
+  async setWorkspaceNotificationMute(workspaceId: string, mute: NotificationMute | null)
+      : Promise<void> {
+    let record = this.storage.gadgets.get(workspaceId);
+    if (!record) throw new Error("No such workspace belonging to user.");
+    record.notificationMute = mute ?? undefined;
+    this.storage.gadgets.put(record);
+  }
+
+  #readCursors = new Map<string, ChatReadCursor>();
+  // Each listing lifetime has an identity so pre-removal work cannot commit after readmission.
+  #unreadWorkspaces = new Map<string, AbortController>();
+  #chatWork = new Map<string, Promise<void>>();
+  #notificationChats = new Map<string, {workspaceId: string; chatId: number; count: number}>();
+
+  #cursor(workspaceId: string, chatId: number): ChatReadCursor {
+    return this.#readCursors.get(`${workspaceId}:${chatId}`) ??
+      {workspaceId, chatId, readThroughSequence: -1, unreadCount: 0, notifiedThroughSequence: -1};
+  }
+
+  #storeCursor(cursor: ChatReadCursor): boolean {
+    let old = this.#readCursors.get(`${cursor.workspaceId}:${cursor.chatId}`);
+    if (old && old.readThroughSequence === cursor.readThroughSequence &&
+        old.readThroughVisibleSequence === cursor.readThroughVisibleSequence &&
+        old.latestVisibleSequence === cursor.latestVisibleSequence &&
+        old.unreadCount === cursor.unreadCount &&
+        old.notifiedThroughSequence === cursor.notifiedThroughSequence &&
+        old.notificationsEnabled === cursor.notificationsEnabled &&
+        old.hasParticipated === cursor.hasParticipated &&
+        old.fanoutEnrolled === cursor.fanoutEnrolled &&
+        old.notifiedEventIds?.join() === cursor.notifiedEventIds?.join() && old.deleted === cursor.deleted &&
+        old.head?.chatTitle === cursor.head?.chatTitle && old.head?.latestSequence === cursor.head?.latestSequence &&
+        old.head?.latestMessagePreview === cursor.head?.latestMessagePreview &&
+        old.headUpdatedAt?.getTime() === cursor.headUpdatedAt?.getTime() &&
+        old.head?.latestActivityAt?.getTime() === cursor.head?.latestActivityAt?.getTime() &&
+        old.head?.working === cursor.head?.working &&
+        JSON.stringify(old.head?.waiting) === JSON.stringify(cursor.head?.waiting)) return false;
+    this.storage.chatReadCursors.put(cursor);
+    return true;
+  }
+
+  #mergeHead(current: ChatReadCursor, incoming: {head?: ChatTimelineHead; headUpdatedAt?: Date; hasParticipated?: boolean}) {
+    let at = incoming.headUpdatedAt?.getTime(), previous = current.headUpdatedAt?.getTime();
+    let newer = incoming.head && (!current.head || incoming.head.latestSequence > current.head.latestSequence ||
+      (incoming.head.latestSequence === current.head.latestSequence &&
+        at !== undefined && (previous === undefined || at > previous)));
+    return {...(newer ? {head: incoming.head, headUpdatedAt: incoming.headUpdatedAt} :
+      {head: current.head, headUpdatedAt: current.headUpdatedAt}),
+      hasParticipated: current.hasParticipated === true ? true : incoming.hasParticipated ?? current.hasParticipated};
+  }
+
+  #hasWorkspace(workspaceId: string): boolean {
+    return this.#unreadWorkspaces.has(workspaceId);
+  }
+
+  #wasNotified(cursor: ChatReadCursor, event: {sequence: number; id: string}): boolean {
+    return event.sequence < cursor.notifiedThroughSequence ||
+      (event.sequence === cursor.notifiedThroughSequence &&
+        (!cursor.notifiedEventIds || cursor.notifiedEventIds.includes(event.id)));
+  }
+
+  #acknowledgeNotification(cursor: ChatReadCursor, event: {sequence: number; id: string}): ChatReadCursor {
+    return this.#wasNotified(cursor, event) ? cursor : {...cursor, notifiedThroughSequence: event.sequence,
+      notifiedEventIds: [...(event.sequence === cursor.notifiedThroughSequence
+        ? cursor.notifiedEventIds ?? [] : []), event.id]};
+  }
+
+  // Only alert delivery awaits under the mutex. Counts and read commands commit synchronously
+  // so a slow notification provider cannot delay read horizons or badge updates.
+  async #serialize(key: string, operation: () => Promise<void>) {
+    let previous = this.#chatWork.get(key) ?? Promise.resolve();
+    let current = previous.catch(() => {}).then(operation);
+    this.#chatWork.set(key, current);
+    try { await current; }
+    finally { if (this.#chatWork.get(key) === current) this.#chatWork.delete(key); }
+  }
+
+  #unreadSnapshot(scope: UnreadStateScope, summary = this.#unreadSummary()): UserUnreadState {
+    // The tracked chats with a head, newest latest message first.
+    if (scope === "recent") {
+      return {...summary, chats: [...this.#readCursors.values()]
+        .filter(cursor => cursor.head && this.#hasWorkspace(cursor.workspaceId) && !cursor.deleted)
+        .toSorted((a, b) => (b.head?.latestActivityAt?.getTime() ?? 0) - (a.head?.latestActivityAt?.getTime() ?? 0))
+        .slice(0, RECENT_THREADS_LIMIT)
+        .map(cursor => this.#unreadThread(cursor))};
+    }
+    let chats: ChatReadState[] = [];
+    if (scope !== "summary") {
+      for (let cursor of this.#readCursors.values()) {
+        if (this.#hasWorkspace(cursor.workspaceId) && !cursor.deleted &&
+            (scope === "unread" ? cursor.unreadCount > 0 && this.#chatNotificationsEnabled(cursor) : cursor.workspaceId === scope.workspaceId)) {
+          chats.push(this.#readState(cursor));
+        }
+      }
+    }
+    return {...summary, chats};
+  }
+
+  #readState(cursor: ChatReadCursor): ChatReadState {
+    return {workspaceId: cursor.workspaceId, chatId: cursor.chatId,
+      readThroughSequence: cursor.readThroughSequence, unreadMessageCount: cursor.unreadCount,
+      ...(cursor.readThroughVisibleSequence === undefined || cursor.fanoutEnrolled === false
+        ? {readStatePending: true as const} : {}),
+      notificationsEnabled: this.#chatNotificationsEnabled(cursor),
+      notificationsEnabledOverride: cursor.notificationsEnabled,
+      ...(cursor.hasParticipated === true ? {participated: true as const} : {})};
+  }
+
+  #unreadThread(cursor: ChatReadCursor): UnreadThread {
+    return {...this.#readState(cursor),
+      chatTitle: cursor.head?.chatTitle ?? `Thread ${cursor.chatId}`,
+      latestSequence: cursor.head?.latestSequence ?? -1,
+      latestMessagePreview: cursor.head?.latestMessagePreview,
+      latestActivityAt: cursor.head?.latestActivityAt,
+      latestAuthor: cursor.head?.latestAuthor,
+      ...(cursor.head?.working ? {working: true as const} : {}),
+      ...(cursor.head?.waiting ? {waiting: cursor.head.waiting} : {})};
+  }
+
+  #chatNotificationsEnabled(cursor: ChatReadCursor): boolean {
+    return cursor.notificationsEnabled ?? cursor.hasParticipated !== false;
+  }
+
+  #chatAlertEnabled(cursor: ChatReadCursor, kind: UserNotification["kind"]): boolean {
+    // Approval requests bypass the participation default, but never an explicit mute.
+    return this.#chatNotificationsEnabled(cursor) ||
+      (kind === "permissionRequested" && cursor.notificationsEnabled !== false);
+  }
+
+  // Consume alerts independently of read history, so unmuting cannot replay them.
+  #skipChatNotifications(cursor: ChatReadCursor, through = cursor.head?.latestSequence ?? -1): ChatReadCursor {
+    let events = this.#notificationChats.has(`${cursor.workspaceId}:${cursor.chatId}`)
+      ? Array.from(this.storage.notificationOutbox.list({prefix: `${cursor.workspaceId}:${chatKeyPrefix(cursor.chatId)}`})) : [];
+    for (let event of events) {
+      through = Math.max(through, event.sequence);
+      this.storage.notificationOutbox.deleteRecord(event);
+    }
+    return {...cursor,
+      notifiedThroughSequence: Math.max(cursor.notifiedThroughSequence, through), notifiedEventIds: undefined};
+  }
+
+  /** Store this user's per-chat override using an authorized workspace snapshot, without a callback. */
+  async setChatNotificationsEnabled(workspaceId: string, chatId: number, enabled: boolean,
+      baseline: Pick<ChatAdmissionBaseline, "hasParticipated" | "notifiedThroughSequence">): Promise<void> {
+    if (!this.#hasWorkspace(workspaceId)) throw new Error("Workspace is not available.");
+    let current = this.#cursor(workspaceId, chatId);
+    if (current.deleted) throw new Error("Chat has been deleted.");
+    if (current.notificationsEnabled === enabled) return;
+    this.ctx.storage.transactionSync(() => {
+      // Preference changes leave read accounting and its paired head to ordinary fanout.
+      let cursor = {...current, notificationsEnabled: enabled,
+        hasParticipated: current.hasParticipated === true ? true : baseline.hasParticipated ?? current.hasParticipated};
+      this.#storeCursor(this.#skipChatNotifications(cursor, baseline.notifiedThroughSequence));
+    });
+    this.#unreadChanged(workspaceId, chatId);
+    await this.#armExpirySweep();
+  }
+
+  /**
+   * Called by a workspace when the user marks one of its chats read (`rewind` false) or unread
+   * (`rewind` true); see `Overseer.markChatRead()` / `markChatUnread()`. Returns whether the user's
+   * read state changed. Uses only this DO's own state, and never delivers queued notifications, so
+   * a delivery failure can't make the read command fail.
+   */
+  async applyReadHorizon(workspaceId: string, chatId: number, position: ChatReadPosition,
+      rewind: boolean): Promise<boolean> {
+    if (!this.#hasWorkspace(workspaceId)) return false;
+    let key = `${workspaceId}:${chatId}`;
+    let current = this.#cursor(workspaceId, chatId);
+    if (current.deleted) return false;
+    let through = position.readThroughSequence;
+    let visible = position.readThroughVisibleSequence;
+    // An own-message arrival may already have advanced beyond this source-authorized boundary.
+    if (!rewind && current.readThroughSequence > through) {
+      through = current.readThroughSequence;
+      visible = current.readThroughVisibleSequence!;
+    }
+    let latest = Math.max(current.latestVisibleSequence ?? 0, position.latestVisibleSequence);
+    let changed = this.#storeCursor({...current, ...this.#mergeHead(current, position),
+      readThroughSequence: through, readThroughVisibleSequence: visible,
+      fanoutEnrolled: true,
+      latestVisibleSequence: latest, unreadCount: latest - visible,
+      notifiedThroughSequence: this.#readCursors.has(key) ? current.notifiedThroughSequence : position.notificationBaseline});
+    if (changed) this.#unreadChanged(workspaceId, chatId);
+    return changed;
+  }
+
+  // Only notification delivery takes this path. All payloads needed for recovery are local.
+  async #processChat(workspaceId: string, chatId: number, retryFailures = false): Promise<void> {
+    let admission = this.#unreadWorkspaces.get(workspaceId);
+    let key = `${workspaceId}:${chatId}`;
+    let hadNotifications = this.#notificationChats.has(key);
+    try {
+      await this.#serialize(key, async () => {
+        if (!admission || this.#unreadWorkspaces.get(workspaceId) !== admission) return;
+        let failures: unknown[] = [];
+        let events = [...this.storage.notificationOutbox.list({prefix: `${workspaceId}:${chatKeyPrefix(chatId)}`})];
+        for (let event of events) {
+          if (this.#unreadWorkspaces.get(workspaceId) !== admission) return;
+          let cursor = this.#readCursors.get(key);
+          if (!cursor || cursor.deleted) return;
+          if (cursor.notificationsEnabled === false) {
+            this.ctx.storage.transactionSync(() => this.#storeCursor(this.#skipChatNotifications(cursor)));
+            return;
+          }
+          let expired = event.expiresAt.getTime() <= Date.now();
+          let skipped = !this.#chatAlertEnabled(cursor, event.kind);
+          // Arrivals deliver new work; only alarm/restart recovery retries failed destinations.
+          if (!expired && !skipped && event.failedSubscriptions !== undefined && !retryFailures) continue;
+          if (!expired && !skipped) {
+            let {sequence: _, expiresAt, failedSubscriptions, ...notification} = event;
+            try {
+              await this.publishNotification(notification, expiresAt.getTime(), failedSubscriptions, event.sequence);
+            } catch (error) {
+              if (this.#unreadWorkspaces.get(workspaceId) !== admission) return;
+              let current = this.#readCursors.get(key);
+              if (!current || current.deleted || !this.#chatAlertEnabled(current, event.kind) ||
+                  !this.storage.notificationOutbox.get(`${workspaceId}:${chatKey(chatId, event.sequence)}:${event.id}`)) return;
+              if (Date.now() < expiresAt.getTime()) {
+                let failed = error instanceof NotificationDeliveryError ? error.failedSubscriptions : failedSubscriptions;
+                failed ??= [];
+                if (event.failedSubscriptions?.join() !== failed.join()) {
+                  this.storage.notificationOutbox.put({...event, failedSubscriptions: failed});
+                }
+                failures.push(error);
+                continue;
+              }
+              expired = true;
+            }
+          }
+          if (this.#unreadWorkspaces.get(workspaceId) !== admission) return;
+          let checkpoint = this.#readCursors.get(key);
+          if (!checkpoint || checkpoint.deleted) return;
+          if (expired) logger.warn("notification delivery expired", {
+            event: "notification.delivery.expired", gadgetId: workspaceId, chatId, sequence: event.sequence,
+          });
+          this.ctx.storage.transactionSync(() => {
+            this.storage.notificationOutbox.deleteRecord(event);
+            // Lower positions can remain queued for failed devices after a later event completes.
+            this.#storeCursor(this.#acknowledgeNotification(checkpoint, event));
+          });
+        }
+        if (failures.length) throw failures[0];
+      });
+    } finally {
+      if (hadNotifications || this.#notificationChats.has(key)) await this.#armExpirySweep();
+    }
+  }
+
+  /** Read inbox rows directly from the user's local projection. */
+  async getUnreadThreads(): Promise<UnreadThread[]> {
+    return [...this.#readCursors.values()]
+      .filter(cursor => this.#hasWorkspace(cursor.workspaceId) && !cursor.deleted && cursor.unreadCount > 0 && this.#chatNotificationsEnabled(cursor))
+      .map(cursor => this.#unreadThread(cursor))
+      .toSorted((a, b) => (b.latestActivityAt?.getTime() ?? 0) - (a.latestActivityAt?.getTime() ?? 0) ||
+        a.chatTitle.localeCompare(b.chatTitle) || a.workspaceId.localeCompare(b.workspaceId) || a.chatId - b.chatId);
+  }
+
+  /** Only tracked private state for this workspace; its ordinary thread list stays source-owned. */
+  async getWorkspaceUnreadState(workspaceId: string): Promise<ChatReadState[]> {
+    if (!this.#hasWorkspace(workspaceId)) return [];
+    return [...this.#readCursors.values()]
+      .filter(cursor => cursor.workspaceId === workspaceId && !cursor.deleted)
+      .map(cursor => this.#readState(cursor));
+  }
+
+  /** Rollups are calculated from the same hydrated rows as live badge updates. */
+  async getUnreadSummary(): Promise<UserUnreadSummary> {
+    return this.#unreadSummary();
+  }
+
+  #unreadSummary(): UserUnreadSummary {
+    let workspaces = new Map<string, WorkspaceUnreadSummary>();
+    let unreadChatCount = 0, unreadMessageCount = 0;
+    for (let cursor of this.#readCursors.values()) {
+      if (!this.#hasWorkspace(cursor.workspaceId) || cursor.deleted || cursor.unreadCount <= 0 ||
+          !this.#chatNotificationsEnabled(cursor)) continue;
+      unreadChatCount++;
+      unreadMessageCount += cursor.unreadCount;
+      let summary = workspaces.get(cursor.workspaceId) ??
+        {workspaceId: cursor.workspaceId, unreadChatCount: 0, unreadMessageCount: 0};
+      summary.unreadChatCount++;
+      summary.unreadMessageCount += cursor.unreadCount;
+      workspaces.set(cursor.workspaceId, summary);
+    }
+    return {unreadChatCount, unreadMessageCount, workspaces: [...workspaces.values()]};
+  }
+
+  async subscribeToUnreadState(scope: UnreadStateScope, subscriber: RpcStub<UnreadStateSubscriber>): Promise<RpcStub<{}>> {
+    return this.#unreadSubscribers.add(subscriber, listener => listener.updated(this.#unreadSnapshot(scope)), scope);
+  }
+
+  #unreadChanged(workspaceId?: string, chatId?: number): void {
+    this.#queueBadge();
+    let cursor = workspaceId === undefined || chatId === undefined ? undefined :
+      this.#readCursors.get(`${workspaceId}:${chatId}`);
+    let live = cursor && this.#hasWorkspace(cursor.workspaceId) && !cursor.deleted ? cursor : undefined;
+    let chat = live ? this.#readState(live) : null;
+    if (!this.#unreadSubscribers.size) return;
+    let summary = this.#unreadSummary();
+    let change = workspaceId === undefined || chatId === undefined ? undefined : {workspaceId, chatId,
+      summary: {unreadChatCount: summary.unreadChatCount, unreadMessageCount: summary.unreadMessageCount,
+        workspace: summary.workspaces.find(workspace => workspace.workspaceId === workspaceId) ??
+          {workspaceId, unreadChatCount: 0, unreadMessageCount: 0}}};
+    this.#unreadSubscribers.send((listener, scope) => {
+      if (!change) return listener.updated(this.#unreadSnapshot(scope, summary));
+      if (scope === "summary" || (scope !== "unread" && scope !== "recent" && scope.workspaceId !== change.workspaceId)) {
+        return listener.summaryUpdated(change.summary);
+      }
+      if (scope === "recent") {
+        return listener.chatUpdated(change.workspaceId, change.chatId, live?.head ? this.#unreadThread(live) : null, change.summary);
+      }
+      return listener.chatUpdated(change.workspaceId, change.chatId,
+        scope === "unread" && (!chat?.unreadMessageCount || !chat.notificationsEnabled) ? null : chat, change.summary);
+    });
+  }
+
+  // This version belongs to the existing push-service replacement protocol, not read state.
+  #queueBadge(force = false): void {
+    if (!this.env.NOTIFICATION_SERVICE_URL ||
+        !Object.keys(this.storage.phoneNotificationSubscriptions.get()).length) return;
+    let previous = this.storage.notificationBadge.get();
+    let {unreadMessageCount} = this.#unreadSummary();
+    if (!force && previous.count === unreadMessageCount) return;
+    this.storage.notificationBadge.put({version: previous.version + 1,
+      count: unreadMessageCount, retryAt: Math.min(previous.retryAt ?? Infinity, Date.now() + 1_000),
+      expiresAt: Date.now() + NOTIFICATION_RETRY_LIFETIME_MS});
+    this.ctx.waitUntil(this.#armExpirySweep());
+  }
+
+  async #flushBadge(): Promise<void> {
+    let pending = this.storage.notificationBadge.get();
+    if (pending.count === null || pending.retryAt === undefined) return;
+    let now = Date.now();
+    // Pending replacements from before expiry was introduced get one bounded retry window.
+    let expiresAt = pending.expiresAt ?? now + NOTIFICATION_RETRY_LIFETIME_MS;
+    if (expiresAt <= now) {
+      this.storage.notificationBadge.put({version: pending.version, count: pending.count});
+      await this.#armExpirySweep();
+      return;
+    }
+    if (pending.retryAt > now) return;
+    // Persist the retry before dispatch, so eviction or a lost ACK replays the same replacement.
+    this.storage.notificationBadge.put({...pending, expiresAt, retryAt: Math.min(expiresAt, now + 30_000)});
+    await this.#armExpirySweep();
+    let store = this.storage.phoneNotificationSubscriptions;
+    let {version, count} = pending;
+    let results = await Promise.allSettled(Object.entries(store.get()).map(async ([deviceKey, subscriptionId]) => {
+      if (!await deliverBadge(this.env, subscriptionId, version, count)) {
+        let current = store.get();
+        if (current[deviceKey] === subscriptionId) {
+          delete current[deviceKey];
+          store.put(current);
+        }
+      }
+    }));
+    let failed = false;
+    for (let result of results) if (result.status === "rejected") {
+      failed = true;
+      logger.warn("unread badge delivery deferred", {event: "notification.badge.deferred", error: result.reason});
+    }
+    if (!failed && this.storage.notificationBadge.get().version === version) {
+      this.storage.notificationBadge.put({version, count});
+    }
+    await this.#armExpirySweep();
+  }
+
+  /**
+   * Called by a workspace when one of its chats changes (see `ChatMessageProgress`), or with null
+   * when the chat was deleted. Saves the new unread count and
+   * queues any notifications before returning, so the workspace can stop retrying. Notifications
+   * are then delivered in the background, so a slow delivery never holds up the workspace.
+   */
+  async messageArrived(workspaceId: string, chatId: number, progress: ChatMessageProgress | null): Promise<void> {
+    if (!this.#hasWorkspace(workspaceId)) return;
+    let key = `${workspaceId}:${chatId}`;
+    if (!progress) {
+      let hadNotifications = this.#notificationChats.has(key);
+      this.#forgetChat(workspaceId, chatId);
+      if (hadNotifications) await this.#armExpirySweep();
+      return;
+    }
+    let cursor = this.#cursor(workspaceId, chatId);
+    if (cursor.deleted) return;
+    // Preference-only rows aren't enrolled either. Wait for a new message or a read command.
+    if (progress.firstMessageSequence === undefined && cursor.readThroughVisibleSequence === undefined) return;
+    let readThroughVisibleSequence = cursor.readThroughVisibleSequence;
+    if (readThroughVisibleSequence === undefined) {
+      readThroughVisibleSequence = (progress.firstVisibleSequence ?? progress.latestVisibleSequence + 1) - 1;
+      cursor = {...cursor,
+        readThroughSequence: (progress.firstMessageSequence ?? 0) - 1,
+        readThroughVisibleSequence,
+        notifiedThroughSequence: this.#readCursors.has(key)
+          ? cursor.notifiedThroughSequence : (progress.firstMessageSequence ?? 0) - 1};
+    }
+    if (progress.notificationBaseline !== undefined && progress.notificationBaseline >= cursor.notifiedThroughSequence) {
+      cursor = {...cursor, notifiedThroughSequence: progress.notificationBaseline, notifiedEventIds: undefined};
+    }
+    let latest = Math.max(cursor.latestVisibleSequence ?? 0, progress.latestVisibleSequence);
+    // Consume only a single own message when already caught up. Gaps/coalesced arrivals keep
+    // the ordinary count: their other messages have not been read merely because the user sent.
+    if ((cursor.latestVisibleSequence ?? readThroughVisibleSequence) === readThroughVisibleSequence &&
+        latest === readThroughVisibleSequence + 1 &&
+        progress.latestMessageAuthorId === this.storage.profile.get().id) {
+      readThroughVisibleSequence = latest;
+      cursor = {...cursor, readThroughSequence: progress.head.latestSequence, readThroughVisibleSequence};
+    }
+    // A head's state alone (`statusOnly`) goes on the latest message the user holds: their read
+    // positions are paired with it, and Mark all read takes both from it.
+    let head = !progress.statusOnly ? progress.head : cursor.head && withHeadState(cursor.head, progress.head);
+    cursor = {...cursor, ...this.#mergeHead(cursor, {...progress, head}), latestVisibleSequence: latest,
+      fanoutEnrolled: cursor.fanoutEnrolled === true ? true : progress.fanoutEnrolled ?? cursor.fanoutEnrolled,
+      unreadCount: latest - readThroughVisibleSequence};
+    let hadNotifications = this.#notificationChats.has(key);
+    let changed = this.ctx.storage.transactionSync(() => {
+      if (cursor.notificationsEnabled === false) {
+        return this.#storeCursor(this.#skipChatNotifications(cursor,
+          Math.max(progress.head.latestSequence, ...progress.notifications.map(event => event.sequence))));
+      }
+      let updated = cursor;
+      for (let event of progress.notifications) {
+        let eventKey = `${workspaceId}:${chatKey(chatId, event.sequence)}:${event.id}`;
+        if (!this.#wasNotified(cursor, event) && !this.storage.notificationOutbox.get(eventKey)) {
+          if (this.#chatAlertEnabled(cursor, event.kind)) {
+            this.storage.notificationOutbox.put({...event, workspaceId, chatId,
+              expiresAt: new Date(Date.now() + NOTIFICATION_RETRY_LIFETIME_MS)});
+          } else {
+            updated = this.#acknowledgeNotification(updated, event);
+          }
+        }
+      }
+      return this.#storeCursor(updated);
+    });
+    if (changed) this.#unreadChanged(workspaceId, chatId);
+    if (hadNotifications || this.#notificationChats.has(key)) await this.#armExpirySweep();
+    if (this.#notificationChats.has(key)) {
+      this.ctx.waitUntil(this.#processChat(workspaceId, chatId).catch(error => {
+        logger.warn("notification delivery deferred", {event: "notification.delivery.deferred", error});
+      }));
+    }
+  }
+
+  /** Mark the locally known heads in one workspace read, without waking the workspace. */
+  async markWorkspaceRead(workspaceId: string): Promise<void> {
+    this.#markRead(workspaceId);
+  }
+
+  /** Mark all locally known heads read; later source updates remain unread. */
+  async markAllRead(): Promise<void> {
+    this.#markRead();
+  }
+
+  #markRead(workspaceId?: string): void {
+    let changed = false;
+    for (let cursor of this.#readCursors.values()) {
+      if ((workspaceId !== undefined && cursor.workspaceId !== workspaceId) ||
+          !this.#hasWorkspace(cursor.workspaceId) || cursor.deleted || !cursor.unreadCount) continue;
+      // No await: the head and paired read positions belong to the same source update.
+      if (this.#storeCursor({...cursor, readThroughSequence: cursor.head!.latestSequence,
+          readThroughVisibleSequence: cursor.latestVisibleSequence!, unreadCount: 0})) changed = true;
+    }
+    if (changed) this.#unreadChanged();
+  }
+
+  async #deliverNotifications(): Promise<void> {
+    let results = await Promise.allSettled([...this.#notificationChats.values()]
+      .map(({workspaceId, chatId}) => this.#processChat(workspaceId, chatId, true)));
+    await this.#armExpirySweep();
+    for (let result of results) if (result.status === "rejected") throw result.reason;
+  }
+
+  #forgetChat(workspaceId: string, chatId: number): void {
+    this.ctx.storage.transactionSync(() => {
+      for (let event of Array.from(this.storage.notificationOutbox.list({prefix: `${workspaceId}:${chatKeyPrefix(chatId)}`}))) {
+        this.storage.notificationOutbox.deleteRecord(event);
+      }
+      // A tombstone fences delayed source retries, including after eviction, without a source
+      // existence check. There is no undelete and the workspace never reuses a chat ID.
+      this.#storeCursor({...this.#cursor(workspaceId, chatId), unreadCount: 0, deleted: true});
+    });
+    this.#unreadChanged(workspaceId, chatId);
+  }
+
+  /** Remove the listing and its accepted work before the source is destroyed; no callback read. */
+  async workspaceRemoved(workspaceId: string): Promise<void> {
+    await this.deleteWorkspace(workspaceId);
+    await this.#armExpirySweep();
+  }
+
+  #forgetUnreadWorkspace(workspaceId: string): void {
+    let cursors = [...this.#readCursors.values()].filter(cursor => cursor.workspaceId === workspaceId);
+    this.ctx.storage.transactionSync(() => {
+      if (cursors.length) this.storage.chatReadCursors.byWorkspace.delete(workspaceId);
+      for (let event of Array.from(this.storage.notificationOutbox.list({prefix: `${workspaceId}:`}))) {
+        this.storage.notificationOutbox.deleteRecord(event);
+      }
+    });
+    if (cursors.length) this.#unreadChanged();
+  }
+
+  /**
+   * Offer a notification to visible clients, otherwise use push. The caller advances its
+   * notifiedThroughSequence only once this delivery succeeds or policy intentionally skips it.
+   */
+  async publishNotification(notification: UserNotification,
+      retryUntil = Date.now() + NOTIFICATION_ATTEMPT_TIMEOUT_MS, retrySubscriptions?: string[], sequence?: number): Promise<void> {
+    let chatEnabled = () => {
+      let cursor = this.#readCursors.get(`${notification.workspaceId}:${notification.chatId}`);
+      if (cursor && (cursor.deleted || !this.#chatAlertEnabled(cursor, notification.kind))) return false;
+      // A mute may have consumed this queued event while a browser was deciding whether to show it.
+      return sequence === undefined || !!this.storage.notificationOutbox.get(
+        `${notification.workspaceId}:${chatKey(notification.chatId, sequence)}:${notification.id}`);
+    };
+    if (!chatEnabled()) return;
+    let mute = this.storage.gadgets.get(notification.workspaceId)?.notificationMute;
+    if (notification.kind === "taskCompleted" && mute &&
+        ("indefinite" in mute || mute.until.getTime() > Date.now())) {
+      return;
+    }
+    let stores = [this.storage.phoneNotificationSubscriptions, this.storage.browserNotificationSubscriptions];
+    let subscriptions = stores.flatMap(store => Object.entries(store.get())
+      .filter(([, id]) => retrySubscriptions === undefined || retrySubscriptions.includes(id))
+      .map(([deviceKey, subscriptionId]) => ({store, deviceKey, subscriptionId})));
+    let attemptUntil = Math.min(retryUntil, Date.now() + NOTIFICATION_ATTEMPT_TIMEOUT_MS);
+    let admission = this.#unreadWorkspaces.get(notification.workspaceId);
+    let controller = new AbortController();
+    let deadline = setTimeout(() => controller.abort(
+      new DOMException("Notification delivery attempt timed out.", "TimeoutError")),
+      Math.max(1, attemptUntil - Date.now()));
+    let signal = AbortSignal.any([controller.signal,
+      ...(admission ? [admission.signal] : [])]);
+    try {
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      let acknowledged = retrySubscriptions === undefined && await Promise.race([
+        Promise.any(this.#notificationSubscribers.call(listener => listener.notify(notification)))
+            .then(() => true, () => false),
+        new Promise<boolean>(resolve => {
+          timeout = setTimeout(() => resolve(false), Math.max(1, Math.min(3_000, attemptUntil - Date.now())));
+        }),
+      ]).finally(() => clearTimeout(timeout));
+      if (acknowledged || !chatEnabled()) return;
+      signal.throwIfAborted();
+      if (Date.now() >= attemptUntil) throw new Error("Notification delivery attempt timed out.");
+      let results = await Promise.allSettled(subscriptions.map(async ({store, deviceKey, subscriptionId}) => {
+        if (await deliver(this.env, this.#notificationSubject, subscriptionId, notification, signal)) return;
+        // Retire only the failed subscription, preserving a registration made during delivery.
+        let { [deviceKey]: current, ...others } = store.get();
+        if (current === subscriptionId) store.put(others);
+      }));
+      let failed = subscriptions.filter((_, index) => results[index].status === "rejected");
+      if (failed.length) {
+        let failure = results.find(result => result.status === "rejected")!;
+        throw new NotificationDeliveryError(failed.map(({subscriptionId}) => subscriptionId), failure.reason);
+      }
+    } catch (error) {
+      if (error instanceof NotificationDeliveryError) throw error;
+      throw new NotificationDeliveryError(subscriptions.map(({subscriptionId}) => subscriptionId), error);
+    } finally {
+      clearTimeout(deadline);
+    }
   }
 
   async changePassword(oldHash: Uint8Array, newHash: Uint8Array): Promise<void> {
@@ -459,38 +1390,132 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
   }
 
   /**
-   * Called by the overseer every time a collaborator opens a shared gadget.
+   * Mint a deployment admin's read-only view of this account (AdminUserView), for
+   * AdminApiImpl.inspectUser(): reachable only over the Workshop's Durable Object binding, never
+   * through a capability a user holds.
+   *
+   * Refuses (`userNotFound`) an account never created, before anything else and writing nothing:
+   * reaching this object by a name no one signed up with creates no account. `reason` and `terms`
+   * arrive validated (see AdminApiImpl.inspectUser()).
+   *
+   * The open is the view's first call ("inspectUser"): it passes the view's checks (a caller no
+   * longer an admin is refused unrecorded), is recorded as refused and throws `accessOff` while
+   * the deployment's level is "off", and is otherwise recorded in the deployment-wide log before
+   * the view is returned; a record that cannot be written refuses the open.
+   *
+   * Nothing is written to this object, no session starts, the directory is not synced, no alarm
+   * is set and no gatekeeper is called: the view is handed this object's store to read, and each
+   * connected account without its gatekeeper stub. Waking the object still runs what its
+   * constructor runs for any wake, which delivers notifications already queued and re-arms a
+   * missing alarm.
+   */
+  async openForAdmin(adminId: string, reason: string, sessionId: string, terms: AdminViewTerms)
+      : Promise<AdminUserView> {
+    if (!this.storage.created.get()) {
+      throw createAdminAccessError(ADMIN_ACCESS_ERROR_CODES.userNotFound);
+    }
+
+    let view = await openAdminUserView({
+      // A function, so that the view reads this object's environment at each use.
+      env: () => this.env,
+      storage: this.storage,
+      audits: this.ctx.exports.AdminAuditDurableObject,
+      // The stub is dropped here, so the view never holds one.
+      connectedAccounts: () => Array.from(
+          this.#connectedAccountRecords(), ({ account: _account, ...record }) => record),
+      nextAlarm: () => this.ctx.storage.getAlarm(),
+    }, adminId, reason, sessionId, terms);
+    logger.info("admin user view opened", { event: "admin.user.view.opened" });
+    return view;
+  }
+
+  /**
+   * Called by the overseer every time a collaborator opens a shared workspace.
    * Creates the record on first open; updates lastActive on subsequent opens.
    *
    * `role` is cached so listings built from this DO can offer the actions it permits without
    * reopening the workspace to ask. Presentation only: every operation is still authorized by the
    * Overseer when attempted.
+   *
+   * `notificationBaselines` are the chat starting points a "build" collaborator's first admission
+   * seeds, or null where the workspace withheld them (see OverseerImpl.mayReadChatState): the
+   * listing is then recorded without them, still owed to a later open, which seeds them without
+   * resetting the read horizons or notification receipts of chats tracked meanwhile. A listing
+   * paused for chat access (WorkspaceMetadata.chatAccessRequired) is owed them so too, for chats
+   * begun while it was.
+   *
+   * `listingRev` is the workspace's listing revision as of the access check that admitted them,
+   * which raises the floor of the revisions syncWorkspaceListing() takes parts from: one read
+   * before it may have been read under access since revoked or narrowed. It orders `title` too:
+   * a write that arrives after a listing newer than it leaves the title that listing brought.
    */
-  async recordSharedGadgetOpen(
-      gadgetId: string, title: string, ownerProfile: AiChatAuthorInfo, role?: CollaboratorRole
+  async recordSharedWorkspaceOpen(
+      workspaceId: string, title: string, ownerProfile: AiChatAuthorInfo, role: CollaboratorRole,
+      notificationBaselines: ChatAdmissionBaseline[] | null, listingRev?: number
   ): Promise<void> {
-    let record = this.storage.gadgets.get(gadgetId);
+    let record = this.storage.gadgets.get(workspaceId);
     if (record && !record.owner) {
       throw new Error("User owns this workspace; it's not shared with them.");
     }
+    let firstAdmission = !record || record.role !== "build" || record.chatSeedPending === true;
+    let seedPending = role === "build" && firstAdmission && !notificationBaselines;
+    let taken = this.storage.listingRevs.get(workspaceId)?.rev;
     let now = new Date();
     if (record) {
       // Already tracked -- update lastActive and cached fields.
       record.lastActive = now;
-      record.title = title;
+      if (listingRev === undefined || taken === undefined || listingRev >= taken) record.title = title;
       record.owner = ownerProfile;
       record.role = role;
+      if (seedPending) record.chatSeedPending = true;
+      else delete record.chatSeedPending;
       this.storage.gadgets.put(record);
     } else {
-      // First time opening this shared gadget.
+      // First time opening this shared workspace.
       this.storage.gadgets.put({
-        id: gadgetId,
+        id: workspaceId,
         title,
         owner: ownerProfile,
         role,
         created: now,
         lastActive: now,
+        ...(seedPending ? {chatSeedPending: true as const} : {}),
       });
+    }
+    if (listingRev !== undefined) {
+      this.storage.listingRevs.put({workspaceId, rev: Math.max(taken ?? listingRev, listingRev)});
+    }
+    if (role === "use") this.#forgetUnreadWorkspace(workspaceId);
+    else {
+      let changed = false;
+      this.ctx.storage.transactionSync(() => {
+        for (let baseline of notificationBaselines ?? []) {
+          let cursor = this.#readCursors.get(`${workspaceId}:${baseline.chatId}`);
+          if (cursor?.deleted || (!firstAdmission && cursor?.readThroughVisibleSequence === undefined)) continue;
+          let visible = baseline.readThroughVisibleSequence ?? 0;
+          if (!cursor || cursor.readThroughVisibleSequence === undefined) {
+            // A preference-only row already holds a receipt (see setChatNotificationsEnabled): the
+            // seed starts read tracking and keeps that receipt unless its starting point is later.
+            let receipt = cursor && cursor.notifiedThroughSequence >= baseline.notifiedThroughSequence
+              ? {notifiedThroughSequence: cursor.notifiedThroughSequence,
+                ...(cursor.notifiedEventIds ? {notifiedEventIds: cursor.notifiedEventIds} : {})}
+              : {notifiedThroughSequence: baseline.notifiedThroughSequence};
+            this.#storeCursor({workspaceId, chatId: baseline.chatId,
+              head: baseline.head, headUpdatedAt: baseline.headUpdatedAt,
+              notificationsEnabled: cursor?.notificationsEnabled,
+              hasParticipated: cursor?.hasParticipated === true ? true : baseline.hasParticipated,
+              readThroughSequence: baseline.notifiedThroughSequence, readThroughVisibleSequence: visible,
+              latestVisibleSequence: visible, unreadCount: 0, ...receipt});
+            changed = true;
+          } else {
+            let latest = Math.max(visible, cursor.latestVisibleSequence ?? 0);
+            changed = this.#storeCursor({...cursor, ...this.#mergeHead(cursor, baseline), latestVisibleSequence: latest,
+              unreadCount: latest - cursor.readThroughVisibleSequence}) || changed;
+          }
+        }
+      });
+      if (changed) this.#unreadChanged();
+      await this.#armExpirySweep();
     }
   }
 
@@ -499,23 +1524,27 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
    * comes from the Overseer's live sharing graph; this only keeps the listing's available actions
    * accurate after a collaborator is downgraded.
    */
-  async updateSharedGadgetRole(gadgetId: string, role: CollaboratorRole): Promise<void> {
-    let record = this.storage.gadgets.get(gadgetId);
+  async updateSharedWorkspaceRole(workspaceId: string, role: CollaboratorRole): Promise<void> {
+    let record = this.storage.gadgets.get(workspaceId);
     if (!record?.owner) return;
     record.role = role;
+    // Only "build" listings are paused for chat access (see syncWorkspaceListing()).
+    if (role === "use") delete record.chatAccessRequired;
     this.storage.gadgets.put(record);
+    if (role === "use") this.#forgetUnreadWorkspace(workspaceId);
   }
 
   /**
-   * Forgets a gadget shared with this user: drops it from their workspace listing and its outputs
+   * Forgets a workspace shared with this user: drops it from their workspace listing and its outputs
    * from their Outputs index. Called both when the user dismisses it and when their access is
    * revoked (Overseer.refreshAffectedCollaboratorListings()); it grants and revokes nothing.
    */
-  async forgetSharedGadget(gadgetId: string): Promise<void> {
-    let record = this.storage.gadgets.get(gadgetId);
+  async forgetSharedWorkspace(workspaceId: string): Promise<void> {
+    let record = this.storage.gadgets.get(workspaceId);
     if (record && record.owner) {
-      this.storage.gadgets.delete(gadgetId);
-      this.storage.outputs.byWorkspace.delete(gadgetId);
+      this.storage.gadgets.delete(workspaceId);
+      this.storage.outputs.byWorkspace.delete(workspaceId);
+      this.#forgetUnreadWorkspace(workspaceId);
     }
   }
 
@@ -523,65 +1552,268 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     let profile = this.storage.profile.get();
     profile.name = name;
     this.storage.profile.put(profile);
+    this.storage.profileRev.put(this.storage.profileRev.get() + 1);
+    this.#syncDirectory(false);
   }
 
-  async listModels(): Promise<AiChatAuthorInfo[]> {
+  async setOwnCommitEmail(email: string | null): Promise<void> {
+    let profile = this.storage.profile.get();
+    if (email === null) {
+      delete profile.commitEmail;
+    } else {
+      validateCommitEmail(email);
+      profile.commitEmail = email;
+    }
+    this.storage.profile.put(profile);
+  }
+
+  // --- The account-wide admin access grant ---
+  //
+  // One record, in this account alone, that lets deployment admins read the content of every
+  // workspace the user owns. It is the user's own record: none of these methods writes to the
+  // admin audit log, and nothing bounds how often the grant is given or renewed.
+  //
+  // A grant given with a feedback report is shown by that report, from a copy the feedback report
+  // store keeps: the account tells the store of the grant once it is stored, and of each change
+  // to it afterwards. The account's record is the authority; the copy is a display.
+
+  /** The account-wide grant while isAdminGrantLive(), else null: what a workspace asks when an
+   * admin's call needs content and its own storage holds no live grant. It reads one stored
+   * value and writes nothing. */
+  async liveAccountAdminGrant(): Promise<AdminAccessGrant | null> {
+    let grant = this.storage.accountAdminGrant.get();
+    return grant && isAdminGrantLive(grant) ? grant : null;
+  }
+
+  /** AuthenticatedApi.getAccountAdminGrant(). An ended grant kept for as long as the admin audit
+   * log keeps its records is deleted here. */
+  async getAccountAdminGrant(): Promise<AdminAccessGrant | null> {
+    let policy = adminAccessPolicy(await readAdminConfig(this.env), this.env);
+    let grant = this.storage.accountAdminGrant.get();
+    if (!grant || !isAdminGrantPrunable(grant, policy.retentionDays)) return grant;
+    this.storage.accountAdminGrant.put(null);
+    return null;
+  }
+
+  // What the feedback report store is told of `grant` (FeedbackReportsDurableObject.noteGrant()):
+  // with `reportId`, to link that report to it; without, to update the copy reports already show.
+  async #noteReportGrant(grant: AdminAccessGrant, reportId?: string): Promise<void> {
+    let { id, scope, expiresAt, revokedAt: endedAt } = grant;
+    await this.feedbackReports.getByName("").noteGrant(
+        this.storage.profile.get().id, { id, scope, expiresAt, endedAt }, reportId);
+  }
+
+  // Tells the reports `grant` was given with, if any, what the grant says now. The change is
+  // already stored, so a failure is logged and never thrown: the reports' copy stays behind
+  // until revokeAccountAdminAccess() is called again, or the ended grant is replaced. It tells
+  // them while feedback reports are off too, which the store takes, so that a report shows the
+  // grant's true end once they are back on.
+  async #syncReportGrant(grant: AdminAccessGrant): Promise<void> {
+    if (grant.reportId === undefined) return;
+    try {
+      await this.#noteReportGrant(grant);
+    } catch (error) {
+      logger.warn("failed to update a feedback report's copy of its grant", {
+        event: "feedback.report.grant.sync.failed", error,
+      });
+    }
+  }
+
+  /**
+   * AuthenticatedApi.grantAccountAdminAccess(). A live grant is renewed under its id; an ended
+   * one is replaced by a fresh grant, and tells the reports it was given with of its end once
+   * more first, since the account keeps one record and nothing could send that end afterwards.
+   *
+   * `reportId` links a feedback report of the user's to the grant, which keeps the last report it
+   * was given with. The store is asked before anything is stored, so a report that could not
+   * show the grant refuses the call (`notFound`: one that names a workspace its reporter does
+   * not own among them, which the grant would not cover), and the link is made only once the
+   * grant is stored. If the link then fails, a grant this call gave is ended and the error is
+   * thrown; one it renewed stays renewed, since ending it would take away access given before,
+   * and goes back to the report it named before. A renewed grant that named none keeps this
+   * call's report: the store can have made the link and lost its answer, and only a grant that
+   * names a report tells the store of its changes. The reports that show the grant take its end
+   * or its later end: a call made meanwhile can have linked one to a grant this call gave.
+   */
+  async grantAccountAdminAccess(reportId?: string): Promise<AdminAccessGrant> {
+    if (reportId !== undefined && !feedbackReportsEnabled(this.env)) {
+      throw createFeedbackReportError(FEEDBACK_REPORT_ERROR_CODES.off);
+    }
+    let policy = adminAccessPolicy(await readAdminConfig(this.env), this.env);
+    if (policy.access !== "content") {
+      throw createAdminAccessError(ADMIN_ACCESS_ERROR_CODES.contentOff);
+    }
+    // Only the stored grant can tell its reports of its end, and an ended one is about to be
+    // replaced: a report whose copy missed the end is told here, and can then take the fresh one.
+    let last = this.storage.accountAdminGrant.get();
+    if (last && !isAdminGrantLive(last)) await this.#syncReportGrant(last);
+    let profile = this.storage.profile.get();
+    if (reportId !== undefined) {
+      let live = await this.liveAccountAdminGrant();
+      await this.feedbackReports.getByName("").checkGrantLink(
+          profile.id, reportId, { scope: "account", grantId: live?.id });
+    }
+    // Nothing is awaited from here until the grant is put.
+    let stored = this.storage.accountAdminGrant.get();
+    // The live grant with its later end, still naming the report it named before.
+    let renewed = stored && isAdminGrantLive(stored)
+        ? {...stored, expiresAt: new Date(Date.now() + ADMIN_GRANT_LIFETIME_SECONDS * 1000)}
+        : undefined;
+    let grant = renewed ?? newAdminGrant({source: "owner", scope: "account", grantedBy: profile});
+    if (reportId !== undefined) grant = {...grant, reportId};
+    this.storage.accountAdminGrant.put(grant);
+    if (reportId === undefined) {
+      await this.#syncReportGrant(grant);
+      return grant;
+    }
+    try {
+      await this.#noteReportGrant(grant, reportId);
+    } catch (error) {
+      // The link failed, or was made and its answer lost. A grant this call gave is ended, so
+      // that the caller is never told the call failed while a grant it gave stays live. One it
+      // renewed stays renewed: it names the report it named before again, unless a later call
+      // linked another. One that named no report keeps this call's, so that a link the store
+      // did make still takes the grant's later changes; where it made none, those are updates
+      // of no row. Either way the reports that show the grant are told what it says: a later
+      // call can have linked one to a grant this call gave.
+      let kept = this.storage.accountAdminGrant.get();
+      if (kept?.id === grant.id && isAdminGrantLive(kept)) {
+        if (!renewed) {
+          kept = {...kept, revokedAt: new Date(), revokedBy: namedUser(profile)};
+        } else if (kept.reportId === reportId && renewed.reportId !== undefined) {
+          kept = {...renewed, expiresAt: kept.expiresAt};
+        }
+        this.storage.accountAdminGrant.put(kept);
+        await this.#syncReportGrant(kept);
+      }
+      throw error;
+    }
+    return grant;
+  }
+
+  /** AuthenticatedApi.revokeAccountAdminAccess(). It reads no admin configuration, so a grant
+   * can be ended whatever the deployment's level. With no live grant it stores nothing, and
+   * sends the end of the last one to the reports it was given with again: a report whose copy
+   * missed the end is put right by ending the grant again. */
+  async revokeAccountAdminAccess(): Promise<void> {
+    let grant = this.storage.accountAdminGrant.get();
+    if (!grant) return;
+    if (isAdminGrantLive(grant)) {
+      grant = {...grant, revokedAt: new Date(), revokedBy: namedUser(this.storage.profile.get())};
+      this.storage.accountAdminGrant.put(grant);
+    }
+    await this.#syncReportGrant(grant);
+  }
+
+  async listModels(kind: ModelKind = "language"): Promise<AiChatAuthorInfo[]> {
+    let models = await getGatewayModels(this.env);
     let result: AiChatAuthorInfo[] = [];
 
-    // When AI Gateway mode is active, include all suggested models for enabled providers.
-    let gwConfig = getAiGatewayConfig(this.env);
-    let gwModelIds = new Set<string>();
-    if (gwConfig) {
-      for (let entry of gwConfig.getModelList()) {
-        result.push(entry);
-        gwModelIds.add(entry.id);
-      }
+    // When AI Gateway mode is active, include the gateway models the deployment offers.
+    if (models) {
+      result.push(...models.list(kind));
     }
 
-    // Also include user-configured models, skipping any that duplicate a gateway model.
+    // Also include user-configured models, where users may add their own, skipping any that a
+    // gateway model shadows, whatever its mode (see #resolveModel()).
+    if (models && !models.userModels) return result;
     for (let model of this.storage.aiModels.list()) {
-      if (!gwModelIds.has(model.profile.id)) {
+      if (!models?.get(model.profile.id) &&
+          modelKind(model.config.provider, model.config.model) === kind) {
         result.push(model.profile);
       }
     }
     return result;
   }
 
-  async addModel(profile: AiChatAuthorInfo, config: AiModelConfig): Promise<void> {
-    let gwConfig = getAiGatewayConfig(this.env);
-    if (gwConfig && !gwConfig.providers.has(config.provider)) {
+  async addModel(profile: AiChatAuthorInfo, config: RedactedAiModelConfig,
+                 copySecretsFrom?: string): Promise<void> {
+    let models = await getGatewayModels(this.env);
+    models?.refuseUserModel();
+    let source: AiModelConfig | undefined;
+    if (copySecretsFrom !== undefined) {
+      source = this.#getHandAddedModel(copySecretsFrom, models).config;
+    }
+    // A gateway model, whatever its mode, would shadow the new model and leave it unreachable.
+    if (this.storage.aiModels.get(profile.id) || models?.get(profile.id)) {
+      throw new Error(`A model with ID "${profile.id}" already exists.`);
+    }
+    this.#putModel(profile, resolveWithheldSecrets(config, source), models);
+  }
+
+  async getModelConfig(id: string): Promise<{profile: AiChatAuthorInfo, config: RedactedAiModelConfig}> {
+    let {profile, config} = this.#getHandAddedModel(id, await getGatewayModels(this.env));
+    return {profile, config: redactModelConfig(config)};
+  }
+
+  async updateModel(profile: AiChatAuthorInfo, config: RedactedAiModelConfig): Promise<void> {
+    let models = await getGatewayModels(this.env);
+    models?.refuseUserModel();
+    let stored = this.#getHandAddedModel(profile.id, models).config;
+    if (config.provider !== stored.provider || config.model !== stored.model) {
+      throw new Error("A model's provider and model ID can't be changed.");
+    }
+    this.#putModel(profile, resolveWithheldSecrets(config, stored), models);
+  }
+
+  /** The stored record of a model the user added, throwing for AI Gateway models. */
+  #getHandAddedModel(id: string, models: GatewayModels | null): UserAiModelRecord {
+    let record = this.storage.aiModels.get(id);
+    // A stored model sharing a gateway model's ID is shadowed by it (see listModels()).
+    if (!record || models?.get(id)) {
+      throw new Error(`No such hand-added model: ${id}`);
+    }
+    return record;
+  }
+
+  #putModel(profile: AiChatAuthorInfo, config: AiModelConfig, models: GatewayModels | null) {
+    if (models && !models.addableProviders.includes(config.provider)) {
       throw new Error(`Provider "${config.provider}" is not available in AI Gateway mode.`);
     }
+    if (config.provider === "cloudflare-auto-router") {
+      throw new Error("The Auto Router model runs only through an AI Gateway.");
+    }
+    for (let limit of [config.contextWindow, config.outputLimit]) {
+      if (limit !== undefined && !(Number.isSafeInteger(limit) && limit > 0)) {
+        throw new Error("Token limits must be positive integers.");
+      }
+    }
+
+    // capnweb-validate lets through properties that RedactedAiModelConfig omits, and these are a
+    // deployment's to set on its own models.
+    let {reasoning, compactionInputBudget, behavesLike, capabilities, ...own} = config;
 
     profile.type = "agent";
-    this.storage.aiModels.put({profile, config});
+    this.storage.aiModels.put({profile, config: own});
   }
 
   async deleteModel(id: string): Promise<void> {
-    // In AI Gateway mode, don't allow deleting built-in suggested models.
-    let gwConfig = getAiGatewayConfig(this.env);
-    if (gwConfig) {
-      for (let [provider, models] of Object.entries(SUGGESTED_MODELS)) {
-        if (gwConfig.providers.has(provider) && id in models) {
-          throw new Error(`Cannot delete built-in model "${models[id].name}".`);
-        }
-      }
-    }
+    // In AI Gateway mode, don't allow deleting the gateway's own models, whatever their mode.
+    let model = (await getGatewayModels(this.env))?.get(id);
+    if (model) throw new Error(`Cannot delete built-in model "${model.name}".`);
 
     this.storage.aiModels.delete(id);
   }
 
   async setQuickModel(id: string | null): Promise<void> {
+    if (id !== null && isCloudflareLimitsEnabled(this.env)) {
+      throw new Error("Quick tasks run on the deployment's own model while it applies " +
+          "Cloudflare usage limits.");
+    }
     this.storage.quickModel.put(id);
   }
 
   async getQuickModel(): Promise<null | string> {
-    let result = this.storage.quickModel.get();
-    if (result && this.storage.aiModels.get(result)) {
-      return result;
-    } else {
-      return null;
-    }
+    return this.#chosenQuickModel(await getGatewayModels(this.env))?.profile.id ?? null;
+  }
+
+  // The quick model the user chose, while it resolves. A gateway model is not stored here, so
+  // the choice is looked up the way a chat's model is. Quick tasks are counted against no usage
+  // limit, so a deployment that applies Cloudflare limits keeps them on its own quick model.
+  #chosenQuickModel(models: GatewayModels | null): UserAiModelRecord | undefined {
+    let id = this.storage.quickModel.get();
+    if (!id || isCloudflareLimitsEnabled(this.env)) return undefined;
+    return this.#resolveModel(id, models);
   }
 
   async getPreferredModel(): Promise<string | null> {
@@ -590,10 +1822,9 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
 
   async setPreferredModel(id: string | null): Promise<void> {
     if (id !== null) {
-      // Validate that the model exists in the user's configured models or as a gateway model.
-      let gwConfig = getAiGatewayConfig(this.env);
-      let exists = !!this.storage.aiModels.get(id) || !!gwConfig?.resolveModel(id);
-      if (!exists) {
+      // Any model that resolves is accepted, hidden ones included (see
+      // AuthenticatedApi.setPreferredModel()).
+      if (!this.#resolveModel(id, await getGatewayModels(this.env))) {
         throw new Error(`No such model: ${id}`);
       }
     }
@@ -694,69 +1925,70 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
   /** DO NOT MAKE PUBLIC -- returns API keys. Pure read: call sites replay it across DO resets
    * via retryOnDoReset, so it must stay free of writes and side effects. */
   async getChatContext(modelId: string | null): Promise<UserChatContext> {
-    let gwConfig = getAiGatewayConfig(this.env);
-
+    let models = await getGatewayModels(this.env);
     let result: UserChatContext = {
       profile: this.storage.profile.get()
     };
     if (modelId) {
-      // In AI Gateway mode, resolve gateway models first.
-      if (gwConfig) {
-        result.aiModel = gwConfig.resolveModel(modelId);
-      }
+      result.aiModel = this.#resolveModel(modelId, models);
       if (!result.aiModel) {
-        result.aiModel = this.storage.aiModels.get(modelId);
+        models?.refuseDisabled(modelId);
+        // No gateway model has the ID, so a stored model with it is one the deployment keeps
+        // users from running.
+        let stored = this.storage.aiModels.get(modelId);
+        if (stored) models?.refuseUserModel(stored.profile.name);
+        throw new Error(`No such model: ${modelId}`);
       }
-      if (!result.aiModel) throw new Error(`No such model: ${modelId}`);
     }
 
-    // Resolve the quick model (used for lightweight tasks like title generation).
-    if (gwConfig) {
-      // In AI Gateway mode, always use the hardcoded quick model.
-      result.quickModel = gwConfig.getQuickModelConfig();
-    } else {
-      let quickModelId = this.storage.quickModel.get();
-      if (quickModelId) {
-        let quickModel = this.storage.aiModels.get(quickModelId);
-        if (quickModel) {
-          result.quickModel = quickModel.config;
-        }
-      }
+    // Resolve the quick model (used for lightweight tasks like title generation): the user's
+    // choice where it may be used (see #chosenQuickModel), else in AI Gateway mode the
+    // deployment's own.
+    result.quickModel = this.#chosenQuickModel(models)?.config ??
+        models?.gateway.getQuickModelConfig();
+    return result;
+  }
+
+  /**
+   * Resolve a model ID the way chats do: a gateway model shadows a stored model with the same ID
+   * whatever its mode, so a disabled one resolves to nothing rather than to the stored model. No
+   * stored model resolves on a gateway deployment whose users may not add their own.
+   */
+  #resolveModel(id: string, models: GatewayModels | null): UserAiModelRecord | undefined {
+    if (models?.get(id)) return models.resolve(id);
+    return models && !models.userModels ? undefined : this.storage.aiModels.get(id);
+  }
+
+  async listWorkspaces(): Promise<WorkspaceMetadataWithTimestamps[]> {
+    return this.#listWorkspaces();
+  }
+
+  #listWorkspaces(): WorkspaceMetadataWithTimestamps[] {
+    let result: WorkspaceMetadataWithTimestamps[] = [];
+    for (let workspace of this.storage.gadgets.list()) {
+      let listing = workspaceListing(workspace);
+      if (listing) result.push(listing);
     }
     return result;
   }
 
-  async getExternalMessageChatContext(existingChatModelId: string | null): Promise<UserChatContext> {
-    let models = await this.listModels();
-    // Prefer the existing chat's model, then the user's preferred model, then the first available model.
-    let selectedModel = models.find(model => model.id === existingChatModelId)
-      ?? models.find(model => model.id === this.storage.preferredModel.get())
-      ?? models[0];
-
-    return this.getChatContext(selectedModel?.id ?? null);
+  /** See `AuthenticatedApi.subscribeToWorkspaces()`. */
+  async subscribeToWorkspaces(subscriber: RpcStub<WorkspacesSubscriber>): Promise<RpcStub<{}>> {
+    return this.#workspacesSubscribers.add(subscriber, listener => listener.snapshot(this.#listWorkspaces()));
   }
 
-  async listGadgets(): Promise<GadgetMetadataWithTimestamps[]> {
-    let result: GadgetMetadataWithTimestamps[] = [];
-    for (let gadget of this.storage.gadgets.list()) {
-      if (isFullyCreated(gadget)) {
-        result.push(gadget);
-      }
-    }
-    return result;
+  // Tell subscribers of a listing that changed, as listWorkspaces() lists it: a workspace still
+  // provisional is not listed, so it is added once it is fully created.
+  #workspaceListingChanged(old: GadgetRecord | undefined, listing: GadgetRecord | undefined): void {
+    if (!this.#workspacesSubscribers.size) return;
+    let listed = listing ? workspaceListing(listing) : null;
+    if (!listed && !(old && isFullyCreated(old))) return;
+    let workspaceId = (listing ?? old)!.id;
+    this.#workspacesSubscribers.send(listener => listener.updated(workspaceId, listed));
   }
 
-  async updateTitle(gadgetId: string, title: string) {
-    let record = this.storage.gadgets.get(gadgetId);
-    if (!record) {
-      throw new Error("No such workspace belonging to user.");
-    }
-    record.title = title;
-    this.storage.gadgets.put(record);
-  }
-
-  async updatePinned(gadgetId: string, pinned: boolean) {
-    let record = this.storage.gadgets.get(gadgetId);
+  async updatePinned(workspaceId: string, pinned: boolean) {
+    let record = this.storage.gadgets.get(workspaceId);
     if (!record) {
       throw new Error("No such workspace belonging to user.");
     }
@@ -764,54 +1996,161 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     this.storage.gadgets.put(record);
   }
 
-  async getGadget(id: string): Promise<GadgetMetadata | null> {
+  /** The stored record of one of the user's workspaces, whose `created` the Overseer reads once to
+   * date a workspace older than the directory. */
+  async getWorkspace(id: string): Promise<GadgetRecord | null> {
     return this.storage.gadgets.get(id) || null;
   }
 
-  async newGadget(id: string, title: string): Promise<void> {
+  async newWorkspace(id: string, title: string): Promise<void> {
     let created = new Date();
     this.storage.gadgets.put({id, title, created});
   }
 
-  async ensureGadgetRegistered(id: string, title: string): Promise<void> {
-    if (this.storage.gadgets.get(id)) return;
-    await this.newGadget(id, title);
-  }
-
-  async setGadgetLastActive(id: string, time: Date, totalCost: number | undefined): Promise<void> {
-    let gadget = this.storage.gadgets.get(id);
-    if (gadget) {
-      gadget.lastActive = time;
+  async setWorkspaceLastActive(id: string, time: Date, totalCost: number | undefined): Promise<void> {
+    let workspace = this.storage.gadgets.get(id);
+    if (workspace) {
+      workspace.lastActive = time;
       if (totalCost) {
-        gadget.totalCost = totalCost;
+        workspace.totalCost = totalCost;
       }
-      this.storage.gadgets.put(gadget);
+      this.storage.gadgets.put(workspace);
     }
   }
 
-  async deleteGadget(id: string): Promise<void> {
+  async deleteWorkspace(id: string): Promise<void> {
     this.storage.gadgets.delete(id);
     this.storage.outputs.byWorkspace.delete(id);
+    this.#forgetUnreadWorkspace(id);
   }
 
   /**
-   * Replace the set of outputs recorded for one workspace. Called by that workspace's Overseer
-   * whenever its gadget registry changes and whenever it is opened.
+   * Take what a workspace's Overseer mirrors into the user's account (see WorkspaceListing), sent
+   * as each part changes and whenever the user opens the workspace, and retried until taken. Every
+   * part is safe to take again, and one this account ignores is sent again when it next changes.
    *
-   * A workspace the user no longer tracks (deleted, or a shared one they dismissed) has its
-   * entries dropped.
+   * Every part is taken only from a `listingRev` newer than any taken from this workspace before,
+   * or than the floor recordSharedWorkspaceOpen() started a shared listing at. A listing no newer
+   * was read no later than what this account holds, so it may hold what has gone since, or what
+   * a narrowing took away: a push that timed out can arrive after the next.
+   *
+   * - `outputs` replace those recorded for the workspace; one the user no longer tracks (deleted,
+   *   or a shared one they dismissed) has its entries dropped instead.
+   * - `attention` and `hooks` are ignored for a workspace the user doesn't list, or only uses: the
+   *   `gadgets` subscription drops them when either becomes true, so nothing here can outlive it.
+   *   Each hook replaces the one held, or drops it when null; with `hooksFull`, those given
+   *   replace every hook held.
+   * - `chatAccess` replaces what the user must do before chats of a workspace shared with them as
+   *   "build" update again (WorkspaceMetadata.chatAccessRequired, dropped when empty). The chat
+   *   state held stays; a non-empty one has the next open that admits them seed the chats begun
+   *   meanwhile (see recordSharedWorkspaceOpen()).
+   * - `blueprintChanges` are taken for blueprints recorded as published from this workspace; a
+   *   push racing a first publication finds none. They also bring the gadget a blueprint is
+   *   published from to records stored before updateBlueprint() was sent it.
+   * - `title` renames the workspace the user owns, and is mirrored into a shared listing.
+   *   Presentation only there, like the cached role.
+   * - `activity` updates the last-active time and cost of a workspace the user owns.
    */
-  syncWorkspaceOutputs(workspaceId: string, entries: WorkspaceOutputEntry[]): void {
+  syncWorkspaceListing(workspaceId: string, listing: WorkspaceListing): void {
+    let record = this.storage.gadgets.get(workspaceId);
+    let taken = this.storage.listingRevs.get(workspaceId)?.rev;
+    let newer = taken === undefined || listing.listingRev > taken;
+    if (listing.outputs && newer) this.#putWorkspaceOutputs(workspaceId, listing.outputs);
+    if (newer && (listing.attention || listing.hooks) && this.#hasWorkspace(workspaceId)) {
+      // What changed of the hooks held, sent once the write has landed.
+      let changed: {id: number; hook: BoundHookInfo | null}[] = [];
+      this.ctx.storage.transactionSync(() => {
+        if (listing.attention) this.storage.workspaceAttention.put({workspaceId, waiting: listing.attention});
+        if (listing.hooksFull) {
+          // Every hook bound: one held and not among them was unbound in a push this account missed.
+          let bound = new Set(listing.hooks?.map(({id}) => id));
+          for (let {hook: {id}} of Array.from(this.storage.workspaceHooks.byWorkspace.get(workspaceId))) {
+            if (bound.has(id)) continue;
+            this.storage.workspaceHooks.delete(`${workspaceId}:${id}`);
+            changed.push({id, hook: null});
+          }
+        }
+        for (let {id, hook} of listing.hooks ?? []) {
+          if (hook) this.storage.workspaceHooks.put({workspaceId, hook});
+          else this.storage.workspaceHooks.delete(`${workspaceId}:${id}`);
+          changed.push({id, hook});
+        }
+      });
+      if (listing.attention) {
+        let summary = {workspaceId, waiting: listing.attention};
+        this.#summarySubscribers.send(listener => listener.updated(workspaceId, summary));
+      }
+      for (let {id, hook} of changed) {
+        this.#hookSubscribers.send(listener => listener.hookUpdated(workspaceId, id, hook));
+      }
+    }
+    for (let {blueprintId, changes, gadgetId} of newer ? listing.blueprintChanges ?? [] : []) {
+      let record = this.storage.blueprints.get(blueprintId);
+      if (!record || record.gadgetId !== workspaceId) continue;
+      let {unpublishedChanges: was, ...rest} = record;
+      if (was?.code !== changes?.code || was?.bindings !== changes?.bindings || record.workpieceId !== gadgetId) {
+        this.storage.blueprints.put({...rest, workpieceId: gadgetId, ...(changes ? {unpublishedChanges: changes} : {})});
+      }
+    }
+    if (!record) return;
+    if (newer) this.storage.listingRevs.put({workspaceId, rev: listing.listingRev});
+    let updated = record;
+    if (listing.title !== undefined && newer && record.title !== listing.title) {
+      updated = {...updated, title: listing.title};
+    }
+    if (listing.activity && newer && !record.owner) {
+      let {lastActive, totalCost} = listing.activity;
+      updated = {...updated, lastActive, ...(totalCost ? {totalCost} : {})};
+    }
+    if (listing.chatAccess && newer && record.owner && record.role === "build" &&
+        (listing.chatAccess.length || record.chatAccessRequired)) {
+      let {chatAccessRequired: _was, ...rest} = updated;
+      updated = listing.chatAccess.length
+        ? {...rest, chatAccessRequired: listing.chatAccess, chatSeedPending: true} : rest;
+    }
+    if (updated !== record) this.storage.gadgets.put(updated);
+  }
+
+  // Replace the outputs recorded for one workspace, if the user lists it.
+  #putWorkspaceOutputs(workspaceId: string, entries: WorkspaceOutputEntry[]): void {
+    this.#pendingOutputBackfills.delete(workspaceId);
     this.storage.outputs.byWorkspace.delete(workspaceId);
     if (!this.storage.gadgets.get(workspaceId)) return;
     for (let entry of entries) {
       this.storage.outputs.put({...entry, workspaceId});
     }
+    this.#workspaceOutputsChanged(workspaceId);
   }
 
   async listOutputs(): Promise<ListOutputsResult> {
     let catchingUp = await this.#backfillOutputs();
     return {outputs: this.#readOutputs(), catchingUp};
+  }
+
+  async subscribeToOutputs(subscriber: RpcStub<OutputsSubscriber>): Promise<RpcStub<{}>> {
+    let catchingUp = !this.storage.outputsBackfilled.get();
+    let lease = this.#outputSubscribers.add(subscriber,
+      listener => listener.snapshot(this.#readOutputs(), !this.storage.outputsBackfilled.get()));
+    // Where a listOutputs() caller asks again, a subscription drains the remaining pages itself
+    // while anyone listens, then tells them the sweep has ended.
+    if (catchingUp) {
+      this.ctx.waitUntil(this.#outputsBackfill ??= (async () => {
+        while (this.#outputSubscribers.size && await this.#backfillOutputs()) {}
+        let outputs = this.#readOutputs();
+        this.#outputSubscribers.send(listener => listener.snapshot(outputs, false));
+      })().finally(() => { this.#outputsBackfill = undefined; }));
+    }
+    return lease;
+  }
+
+  // Pushes one workspace's outputs as stored once the write in progress is done: the `gadgets`
+  // subscription calls this before its own write lands, and before a removal's outputs go.
+  #workspaceOutputsChanged(workspaceId: string): void {
+    if (!this.#outputSubscribers.size) return;
+    queueMicrotask(() => {
+      let outputs = this.#readOutputs(this.storage.outputs.byWorkspace.get(workspaceId));
+      this.#outputSubscribers.send(listener => listener.updated(workspaceId, outputs));
+    });
   }
 
   // Ask the user's pre-existing workspaces to populate the outputs index, once. Workspaces push as
@@ -820,7 +2159,16 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
   // Sweeps one bounded page and reports whether more remains, rather than sweeping everything: a
   // first Outputs load must not wait on every workspace the user has ever created. The caller
   // drains the rest, so the list fills in while the page is open.
-  async #backfillOutputs(): Promise<boolean> {
+  //
+  // Every caller that asks while a page is being read shares that read, and its result or failure:
+  // two reads of one page at once would each discard the other's outputs and race on the cursor.
+  #backfillOutputs(): Promise<boolean> {
+    return this.#outputsBackfillPage ??= this.#backfillOutputsPage().finally(() => {
+      this.#outputsBackfillPage = undefined;
+    });
+  }
+
+  async #backfillOutputsPage(): Promise<boolean> {
     if (this.storage.outputsBackfilled.get()) return false;
 
     let startAfter = this.storage.outputsBackfillCursor.get() || undefined;
@@ -837,15 +2185,21 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
 
     let ownerId = this.ctx.id.toString();
     let overseers = this.ctx.exports.OverseerDurableObject;
-    let results = await Promise.allSettled(targets.map(id =>
-        overseers.get(overseers.idFromString(id)).getOutputsForOwnerBackfill(ownerId)));
+    let results = await Promise.allSettled(targets.map(async id => {
+      this.#pendingOutputBackfills.add(id);
+      try {
+        let entries = await overseers.get(overseers.idFromString(id)).getOutputsForOwnerBackfill(ownerId);
+        // A push that landed while this read was in flight is newer than what it read.
+        if (entries && this.#pendingOutputBackfills.has(id)) this.#putWorkspaceOutputs(id, entries);
+      } finally {
+        this.#pendingOutputBackfills.delete(id);
+      }
+    }));
 
     let failureCount = 0;
     let firstError: unknown;
-    for (let [index, result] of results.entries()) {
-      if (result.status === "fulfilled") {
-        if (result.value) this.syncWorkspaceOutputs(targets[index], result.value);
-      } else {
+    for (let result of results) {
+      if (result.status === "rejected") {
         if (failureCount === 0) firstError = result.reason;
         ++failureCount;
       }
@@ -874,9 +2228,63 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     return !done;
   }
 
-  #readOutputs(): OutputSummary[] {
+  #dropWorkspaceSummary(workspaceId: string): void {
+    if (this.storage.workspaceAttention.delete(workspaceId)) {
+      this.#summarySubscribers.send(listener => listener.updated(workspaceId, null));
+    }
+    if (this.storage.workspaceHooks.byWorkspace.delete(workspaceId)) {
+      this.#hookSubscribers.send(listener => listener.workspaceDropped(workspaceId));
+    }
+  }
+
+  // Every workspace's summary held, as its Overseer sent it (see syncWorkspaceListing()), unless
+  // no longer listed for building.
+  #readWorkspaceSummaries(): WorkspaceSummary[] {
+    return Array.from(this.storage.workspaceAttention.list()).filter(({workspaceId}) => this.#hasWorkspace(workspaceId));
+  }
+
+  async subscribeToWorkspaceSummaries(subscriber: RpcStub<WorkspaceSummarySubscriber>): Promise<RpcStub<{}>> {
+    return this.#summarySubscribers.add(subscriber, listener => listener.snapshot(this.#readWorkspaceSummaries()));
+  }
+
+  // Every hook held, by workspace, unless no longer listed for building.
+  #readWorkspaceHooks(): WorkspaceHooks[] {
+    let byWorkspace = new Map<string, BoundHookInfo[]>();
+    for (let {workspaceId, hook} of this.storage.workspaceHooks.list()) {
+      if (!this.#hasWorkspace(workspaceId)) continue;
+      let hooks = byWorkspace.get(workspaceId);
+      if (hooks) hooks.push(hook);
+      else byWorkspace.set(workspaceId, [hook]);
+    }
+    return Array.from(byWorkspace, ([workspaceId, hooks]) => ({workspaceId, hooks}));
+  }
+
+  async subscribeToWorkspaceHooks(subscriber: RpcStub<WorkspaceHooksSubscriber>): Promise<RpcStub<{}>> {
+    return this.#hookSubscribers.add(subscriber, listener => listener.snapshot(this.#readWorkspaceHooks()));
+  }
+
+  updatePreferences(update: UserPreferencesUpdate): void {
+    let preferences: UserPreferences = {...this.storage.preferences.get()};
+    for (let [key, value] of Object.entries(update)) {
+      if (value === null) delete preferences[key];
+      else preferences[key] = value;
+    }
+    let size = 0;
+    for (let [key, value] of Object.entries(preferences)) size += key.length + value.length;
+    if (size > MAX_PREFERENCES_SIZE) {
+      throw new Error(`Preferences may take at most ${MAX_PREFERENCES_SIZE} characters in all.`);
+    }
+    this.storage.preferences.put(preferences);
+    this.#preferenceSubscribers.send(listener => listener.updated(preferences));
+  }
+
+  async subscribeToPreferences(subscriber: RpcStub<UserPreferencesSubscriber>): Promise<RpcStub<{}>> {
+    return this.#preferenceSubscribers.add(subscriber, listener => listener.updated(this.storage.preferences.get()));
+  }
+
+  #readOutputs(records: Iterable<WorkspaceOutputEntry & {workspaceId: string}> = this.storage.outputs.list()): OutputSummary[] {
     let result: OutputSummary[] = [];
-    for (let output of this.storage.outputs.list()) {
+    for (let output of records) {
       let workspace = this.storage.gadgets.get(output.workspaceId);
       if (!workspace || !isFullyCreated(workspace)) continue;
       result.push({
@@ -897,11 +2305,14 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
 
   // --- Blueprint methods (called by Overseer during propagation) ---
 
-  async updateBlueprint(id: string, metadata: BlueprintMetadata, gadgetId: string): Promise<boolean> {
+  async updateBlueprint(id: string, metadata: BlueprintMetadata, gadgetId: string,
+      workpieceId: WorkpieceId): Promise<boolean> {
     let existing = this.storage.blueprints.get(id);
-    // Preserve the featured bit across metadata-only/code updates.
+    // Preserve the featured bit across metadata-only/code updates, and what the workspace last
+    // said of its changes, which it says again once this release is recorded there.
     let featured = existing?.featured === true;
-    this.storage.blueprints.put({id, metadata, gadgetId, featured});
+    this.storage.blueprints.put({id, metadata, gadgetId, workpieceId, featured,
+      ...(existing?.unpublishedChanges ? {unpublishedChanges: existing.unpublishedChanges} : {})});
     return featured;
   }
 
@@ -998,9 +2409,7 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
       }
 
       // Delete all R2 objects with the blueprint ID prefix.
-      for (let v = 1; v <= kvRecord.metadata.version; v++) {
-        await this.env.BLUEPRINT_CONTENT.delete(`${id}/${v}`);
-      }
+      await deleteBlueprintContent(this.env, id);
       await this.env.BLUEPRINT_CONTENT.delete(`${BLUEPRINT_SCREENSHOT_R2_PREFIX}${id}`);
 
       // Delete from KV.
@@ -1045,6 +2454,10 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
   }
 
   async listBlueprints(): Promise<BlueprintUserSummary[]> {
+    return this.#listBlueprints();
+  }
+
+  #listBlueprints(): BlueprintUserSummary[] {
     let result: BlueprintUserSummary[] = [];
     let pinnedBlueprintIds = new Set(this.storage.pinnedBlueprints.get());
     for (let record of this.storage.blueprints.list()) {
@@ -1054,15 +2467,19 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     return result;
   }
 
-  private blueprintSummary(record: BlueprintUserRecord, pinnedBlueprintIds: Set<string>): BlueprintUserSummary {
+  private blueprintSummary(record: BlueprintUserRecord, pinnedBlueprintIds: Set<string>,
+      source = this.blueprintSource(record)): BlueprintUserSummary {
     return {
       id: record.id,
       title: record.metadata.title,
       description: record.metadata.description,
-      source: this.blueprintSource(record),
+      source,
       version: record.metadata.version,
       lastUpdated: record.metadata.lastUpdated,
       pinned: pinnedBlueprintIds.has(record.id) || undefined,
+      metadata: record.metadata,
+      screenshotUrl: blueprintScreenshotUrl(record.id, record.metadata),
+      ...(record.unpublishedChanges && source.type === "workspace" ? {unpublishedChanges: record.unpublishedChanges} : {}),
     };
   }
 
@@ -1073,7 +2490,57 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     if (!record.gadgetId) return { type: "imported" };
     let workspace = this.storage.gadgets.get(record.gadgetId);
     if (!workspace) return { type: "deletedWorkspace" };
-    return { type: "workspace", workspaceId: record.gadgetId, workspaceTitle: workspace.title };
+    return { type: "workspace", workspaceId: record.gadgetId, workspaceTitle: workspace.title,
+      ...(record.workpieceId !== undefined ? {gadgetId: record.workpieceId} : {}) };
+  }
+
+  // Own blueprint subscribers follow the record, pins, and the workspace it was published from.
+  // Storage subscribers run before the write, so use the incoming record instead of rereading it.
+  #initializeBlueprintTracking(): void {
+    let changed = (record: BlueprintUserRecord) => {
+      if (!this.#ownBlueprintSubscribers.size) return;
+      this.#ownBlueprintChanged(record.id, this.blueprintSummary(record, new Set(this.storage.pinnedBlueprints.get())));
+    };
+    this.storage.blueprints.subscribe({
+      add: changed,
+      update: (_old, record) => changed(record),
+      remove: record => this.#ownBlueprintChanged(record.id, null),
+    });
+    this.storage.pinnedBlueprints.subscribe({
+      update: pinned => {
+        let before = new Set(this.storage.pinnedBlueprints.get());
+        let after = new Set(pinned);
+        for (let id of new Set([...before, ...after])) {
+          let record = before.has(id) === after.has(id) ? undefined : this.storage.blueprints.get(id);
+          if (record) this.#ownBlueprintChanged(id, this.blueprintSummary(record, after));
+        }
+      },
+    });
+    // A workspace renamed, listed again or deleted changes the `source` of what it published.
+    let workspaceChanged = (listing: GadgetRecord, gone = false) => {
+      if (!this.#ownBlueprintSubscribers.size) return;
+      let pinned = new Set(this.storage.pinnedBlueprints.get());
+      for (let record of this.storage.blueprints.list()) {
+        if (record.gadgetId !== listing.id) continue;
+        let source: BlueprintSource = gone ? {type: "deletedWorkspace"}
+          : {type: "workspace", workspaceId: listing.id, workspaceTitle: listing.title,
+            ...(record.workpieceId !== undefined ? {gadgetId: record.workpieceId} : {})};
+        this.#ownBlueprintChanged(record.id, this.blueprintSummary(record, pinned, source));
+      }
+    };
+    this.storage.gadgets.subscribe({
+      add: listing => workspaceChanged(listing),
+      update: (old, listing) => { if (old.title !== listing.title) workspaceChanged(listing); },
+      remove: listing => workspaceChanged(listing, true),
+    });
+  }
+
+  #ownBlueprintChanged(blueprintId: string, blueprint: BlueprintUserSummary | null): void {
+    this.#ownBlueprintSubscribers.send(listener => listener.updated(blueprintId, blueprint));
+  }
+
+  async subscribeToOwnBlueprints(subscriber: RpcStub<OwnBlueprintsSubscriber>): Promise<RpcStub<{}>> {
+    return this.#ownBlueprintSubscribers.add(subscriber, listener => listener.snapshot(this.#listBlueprints()));
   }
 
   async listLibraryBlueprints(): Promise<BlueprintLibrarySummary[]> {
@@ -1120,9 +2587,10 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
             vendor.getSupportedResources(options),
           ]);
           let enabledResources =
-              filterEnabledResources(config, id, supportedResources);
-          if (enabledResources.length == 0) {
-            // Every resource for this vendor is disabled (or it advertised none) — hide the vendor.
+              filterEnabledResources(config, id, supportedResources)
+                  .filter(resource => resource.connectable !== false || resource.creatable);
+          if (enabledResources.length === 0) {
+            // No admin-enabled resource offers connection or creation — hide the vendor.
             return null;
           }
 
@@ -1139,7 +2607,7 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     return (await Promise.all(promises)).filter(value => value !== null);
   }
 
-  async connectAccount(vendorId: string, resourceUrlPatterns?: string[]): Promise<{url: string}> {
+  async connectAccount(vendorId: string, resourceTypeIds?: string[]): Promise<ConnectFlowStart> {
     let vendor = this.vendors.get(vendorId);
     if (!vendor) {
       throw new Error("No such service: " + vendorId);
@@ -1159,11 +2627,16 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
 
     let callback = this.ctx.exports.GatekeeperConnectCallbackImpl({props});
 
-    let {url} = await vendor.connectAccount(callback, {resourceUrlPatterns});
+    let usesIds = resourceTypeIds !== undefined &&
+      (await vendor.getSupportedResources({ userId: this.storage.profile.get().id }))
+        .some(resource => resource.id !== undefined);
+    let {url} = await vendor.connectAccount(callback, usesIds
+        ? {resourceTypeIds} : {resourceUrlPatterns: resourceTypeIds});
+    let nonce = await this.openConnectFlow(accountId);
     logger.info("account connect started", {
       event: "account.connect.started", vendorId, accountId,
     });
-    return {url};
+    return { url, nonce };
   }
 
   // Iterate every connected-account record, skipping any that fails to load. A record can fail to
@@ -1328,13 +2801,49 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
    * callers (gadget open, app nav) provision and read the accounts back in a single round trip to this
    * DO. Callers filter on `description.singleton` (ambient capsules / catalog) or
    * `description.providesUi` (management-UI listing).
+   * `refreshApps` refreshes management-app metadata for auto-provisioned accounts and filters disabled
+   * apps. Concurrent callers await the same pending refresh. `vendorId` scopes refresh calls for
+   * direct app opens; ordinary agent reads use the saved descriptions.
    */
-  async listProvidedAccounts(): Promise<ProvidedAccountInfo[]> {
+  async listProvidedAccounts(refreshApps = false, vendorId?: string): Promise<ProvidedAccountInfo[]> {
     await this.#ensureAutoProvisionedAccounts();
     let config = await readAdminConfig(this.env);
+    if (refreshApps) {
+      await Promise.all(Array.from(this.#connectedAccountRecords(), async rec => {
+        if (!rec.autoProvisioned || (vendorId !== undefined && rec.vendorId !== vendorId) ||
+            config.disabledGatekeepers.includes(rec.vendorId) ||
+            ambientGatekeeperMode(config, rec.vendorId) === "disabled") return;
+        let refresh = this.#appDiscovery.get(rec.id);
+        if (!refresh) {
+          refresh = (async () => {
+            try {
+              let description = await rec.account.describe();
+              if (JSON.stringify(description.providesUi) === JSON.stringify(rec.description.providesUi)) return;
+              let current = this.storage.connectedAccounts.get(rec.id);
+              // A disconnect may run while describe yields. Preserve other current metadata.
+              if (current) {
+                this.storage.connectedAccounts.put({ ...current,
+                  description: { ...current.description, providesUi: description.providesUi } });
+              }
+            } catch {
+              // Provider error messages may contain response bodies or credentials.
+              logger.warn("failed to refresh an account description for app discovery", {
+                event: "account.describe.refresh.failed", vendorId: rec.vendorId, accountId: rec.id,
+              });
+            }
+          })().finally(() => { this.#appDiscovery.delete(rec.id); });
+          this.#appDiscovery.set(rec.id, refresh);
+        }
+        await refresh;
+      }));
+      // Discovery yields to admin changes; use current availability for the returned list.
+      config = await readAdminConfig(this.env);
+    }
     let result: ProvidedAccountInfo[] = [];
     for (let rec of this.#connectedAccountRecords()) {
       if (!rec.description.singleton && !rec.description.providesUi) continue;
+      // App availability must not remove accounts from the cached singleton reconciliation list.
+      if (refreshApps && config.disabledGatekeepers.includes(rec.vendorId)) continue;
       // A "disabled" ambient gatekeeper's account stays dormant: don't surface its singleton capsule
       // or management UI. (Its data is preserved, so re-enabling restores it.)
       if (rec.autoProvisioned && ambientGatekeeperMode(config, rec.vendorId) === "disabled") continue;
@@ -1360,18 +2869,119 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
 
   /**
    * Open the full-page management UI for an account that declares one. `context.isAdmin` is supplied
-   * fresh by the caller so admin-gated features reflect the user's current status.
+   * fresh by the caller so admin-gated features reflect the user's current status. Return null if
+   * the app is no longer available when it is opened.
    */
-  async startAccountAppUi(accountId: number, context: AppUiContext): Promise<GatekeeperUiFrame> {
-    let record = this.storage.connectedAccounts.get(accountId);
-    if (!record?.description.providesUi) throw new Error("No such app.");
-    return (record.account as unknown as SingletonAccountStub).startAppUi(context);
+  async startAccountAppUi(
+      accountId: number, options: Pick<AppUiContext, "isAdmin">,
+  ): Promise<GatekeeperUiFrame | null> {
+    let record = await this.#uiAccountRecord(accountId);
+    if (!record) return null;
+    let userSelectionExchange = this.ctx.exports.GatekeeperUserSelectionExchangeImpl({
+      props: { selectorUserId: this.ctx.id.toString(), appAccountId: accountId },
+    });
+    return (record.account as unknown as SingletonAccountStub)
+        .startAppUi({ isAdmin: options.isAdmin, userSelectionExchange });
   }
 
-  async ensureAccountResources(accountId: number, resourceUrlPatterns: string[]): Promise<{url?: string}> {
+  // The account record behind one of this user's gatekeeper apps, or undefined
+  // if `accountId` is not a UI-providing account the deployment currently
+  // offers (the same test listProvidedAccounts applies, since a "disabled"
+  // ambient gatekeeper's account stays dormant).
+  async #uiAccountRecord(accountId: number): Promise<ConnectedAccountRecord | undefined> {
+    let config = await readAdminConfig(this.env);
+    let record = this.storage.connectedAccounts.get(accountId);
+    if (!record?.description.providesUi) return undefined;
+    if (config.disabledGatekeepers.includes(record.vendorId)) return undefined;
+    if (record.autoProvisioned) {
+      if (ambientGatekeeperMode(config, record.vendorId) === "disabled") return undefined;
+    }
+    return record;
+  }
+
+  /**
+   * Mint a single-use ticket for a user selected on behalf of a gatekeeper app,
+   * redeemable through that gatekeeper app's exchange capability (see
+   * GatekeeperUserSelectionExchangeImpl). Returns null if the selected user is
+   * this user or does not exist. Self-selection uses stable DO identity because
+   * ctx.id.name may be absent after a cold start through idFromString().
+   */
+  async createGatekeeperUserSelection(
+      appAccountId: number, selectedUserId: string,
+  ): Promise<GatekeeperUserSelection | null> {
+    let app = await this.#uiAccountRecord(appAccountId);
+    if (!app) throw new Error("No such app.");
+    let selectedId = this.ctx.exports.UserDurableObject.idFromName(selectedUserId);
+    if (this.ctx.id.equals(selectedId)) return null;
+    let selectedProfile = await this.ctx.exports.UserDurableObject.get(selectedId).whoamiIfExists();
+    if (!selectedProfile) return null;
+    let profile = { displayName: selectedProfile.name };
+    let { secret, hash: ticketHash } = await newSecretToken();
+    let expiresAt = new Date(Date.now() + GATEKEEPER_USER_SELECTION_LIFETIME_MS);
+    this.storage.pendingUserSelections.put({
+      ticketHash, appAccountId, vendorId: app.vendorId, selectedUserId, expiresAt,
+    });
+    await this.#armExpirySweep();
+    return { ticket: secret.toHex(), profile };
+  }
+
+  /**
+   * Redeem a ticket returned from createGatekeeperUserSelection. A ticket can
+   * only be redeemed once by the gatekeeper app account that minted it. A
+   * ticket minted for a different gatekeeper app account is refused without
+   * being spent, so a later valid exchange can still redeem it. Returns all of
+   * the selected user's eligible same-vendor accounts. The gatekeeper handles
+   * zero or multiple results. A ticket represents a Workshop user, not a
+   * connected account, so a 1:1 mapping with a connected account is not
+   * guaranteed.
+   */
+  async redeemGatekeeperUserSelection(
+      appAccountId: number, ticket: string,
+  ): Promise<RedeemedGatekeeperUserSelection[]> {
+    let ticketHash = await hashPresentedSecret(ticket);
+    let record = ticketHash === undefined
+        ? undefined : this.storage.pendingUserSelections.get(ticketHash);
+    if (!record || record.appAccountId !== appAccountId) {
+      throw new Error("This selection has expired. Please select the user again.");
+    }
+    this.storage.pendingUserSelections.delete(record.ticketHash);
+    if (record.expiresAt.getTime() <= Date.now()) {
+      throw new Error("This selection has expired. Please select the user again.");
+    }
+    let app = await this.#uiAccountRecord(appAccountId);
+    if (!app || app.vendorId !== record.vendorId) throw new Error("No such app.");
+    return this.ctx.exports.UserDurableObject.getByName(record.selectedUserId)
+        .selectableGatekeeperUsers(record.vendorId);
+  }
+
+  /**
+   * Make the account's grant cover the resource types `resourceTypeIds` names. Only the
+   * gatekeeper knows what it was granted, so it decides: it returns the URL of a consent flow that
+   * widens the grant, opened here as a connect flow, or no URL when the grant already covers them.
+   */
+  async ensureAccountResources(accountId: number, resourceTypeIds: string[])
+      : Promise<ConnectFlowStart | null> {
     let record = this.storage.connectedAccounts.get(accountId);
     if (!record) throw new Error("No such account.");
-    return record.account.ensureResources(resourceUrlPatterns);
+    let { url } = await record.account.ensureResources(resourceTypeIds);
+    if (url === undefined) {
+      // Nothing to grant, yet callers ask for what the account's stored description doesn't list as
+      // granted, so that list is out of date. A gatekeeper that renames a resource type's
+      // `urlPattern` reads the grants it recorded under the new name, but the description stored
+      // here keeps the old one until it is fetched again. Fetch it now, or the UI keeps offering a
+      // grant the account already has. Best-effort: null still means nothing needed granting.
+      try {
+        let description = await record.account.describe();
+        let current = this.storage.connectedAccounts.get(accountId);
+        if (current) this.storage.connectedAccounts.put({ ...current, description });
+      } catch (err) {
+        logger.warn("failed to refresh a stale account description", {
+          event: "account.describe.refresh.failed", vendorId: record.vendorId, accountId, error: err,
+        });
+      }
+      return null;
+    }
+    return { url, nonce: await this.openConnectFlow(accountId) };
   }
 
   async subscribeConnectedAccounts(
@@ -1385,6 +2995,9 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     subscriber = subscriber.dup();  // keep stub after return
 
     let seenIds = new Set<number>();
+    const forget = (id: number) => {
+      if (seenIds.delete(id)) subscriber.remove(id);
+    };
     let vendorDescriptions = new Map<string, Promise<VendorDescription>>();
 
     // Snapshot the admin config once for this subscription. Changes take effect when the client
@@ -1392,6 +3005,7 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     let config = await readAdminConfig(this.env);
     let disabledGatekeeperSet = new Set(config.disabledGatekeepers);
 
+    const subscriberUserId = this.storage.profile.get().id;
     async function notifyAdd(record: ConnectedAccountRecord) {
       // Ambient (auto-provisioned) accounts only appear in the Connectors list when their vendor is
       // "optional" — i.e. the user opted in and can manage/remove it. "enabled" (forced) accounts have
@@ -1406,6 +3020,10 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
       }
       if (disabledGatekeeperSet.has(record.vendorId)) {
         return;  // Whole gatekeeper disabled by admin.
+      }
+      if (filter?.expiredOnly && areCredentialsValid(record)) {
+        forget(record.id);
+        return;
       }
       if (filter && !(await checkGatekeeperVendorFilter(
           record.account, record.vendorId, filter))) {
@@ -1444,15 +3062,26 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
       try {
         supportedResources = await record.account.getSupportedResources();
         supportedResources =
-            filterEnabledResources(config, record.vendorId, supportedResources);
+            filterEnabledResources(config, record.vendorId, supportedResources,
+              config.disabledResources[record.vendorId]?.length
+                ? await vendor.getSupportedResources({ userId: subscriberUserId })
+                : supportedResources);
       } catch (err) {
+        supportedResources = [];
         logger.warn("failed to get supported resources for connected account", {
           event: "connected.account.supported.resources.failed",
           accountId: record.id, vendorId: record.vendorId, error: err,
         });
       }
 
-      let credentialsValid = areCredentialsValid(record);
+      // Re-read the record from synchronous DO storage after the async vendor/resource lookups
+      // so a recovery or deletion that occurred mid-flight isn't overwritten by stale state.
+      let current = connectedAccounts.get(record.id);
+      let credentialsValid = current != null && areCredentialsValid(current);
+      if (current == null || (filter?.expiredOnly && credentialsValid)) {
+        forget(record.id);
+        return;
+      }
 
       seenIds.add(record.id);
       subscriber.add(record.id, record.description, vendorDescription,
@@ -1467,10 +3096,7 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
         await notifyAdd(newRecord);
       },
       remove(record: ConnectedAccountRecord): void {
-        if (seenIds.has(record.id)) {
-          subscriber.remove(record.id);
-          seenIds.delete(record.id);
-        }
+        forget(record.id);
       }
     }
 
@@ -1538,18 +3164,47 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     }
   }
 
-  async reconnectAccount(accountId: number): Promise<{url: string}> {
+  async reconnectAccount(accountId: number): Promise<ConnectFlowStart> {
     let record = this.storage.connectedAccounts.get(accountId);
     if (!record) throw new Error("No such account.");
-    return record.account.reconnect();
+    let { url } = await record.account.reconnect();
+    return { url, nonce: await this.openConnectFlow(accountId) };
   }
 
   async startResourceConfigurator(
       accountId: number,
-      resourceUrlPattern: string): Promise<ResourceConfiguratorFrame> {
+      resourceTypeId: string): Promise<ResourceConfiguratorFrame> {
     let record = this.storage.connectedAccounts.get(accountId);
     if (!record) throw new Error("No such account.");
-    return record.account.startResourceConfigurator(resourceUrlPattern);
+    return record.account.startResourceConfigurator(resourceTypeId);
+  }
+
+  async startCreationConfigurator(
+      accountId: number, resourceTypeId: string, purpose?: "create" | "save")
+      : Promise<GatekeeperUiFrame> {
+    let record = this.storage.connectedAccounts.get(accountId);
+    if (!record) throw new Error("No such account.");
+    return (record.account as unknown as CreationConfiguratorStub)
+        .startCreationConfigurator(resourceTypeId, purpose);
+  }
+
+  async saveFile(accountId: number, resourceTypeId: string, destination: string, name: string,
+      contentType: string, file: ReadableStream<Uint8Array>): Promise<{url: string}> {
+    try {
+      let record = this.storage.connectedAccounts.get(accountId);
+      if (!record) throw new Error("No such account.");
+      let resource = findResourceType(await record.account.getSupportedResources(), resourceTypeId);
+      if (!resource?.savableFrom?.includes(contentType)) {
+        throw new Error("This account cannot save that kind of file as that resource type.");
+      }
+      await this.#assertResourceEnabled(record.vendorId, resource);
+      return await (record.account as unknown as FileSaverStub)
+          .saveFile(resourceTypeId, destination, name, contentType, file);
+    } catch (err) {
+      // A refusal leaves the file unread: tell its producer now, not at its own deadline.
+      void file.cancel(err).catch(() => {});
+      throw err;
+    }
   }
 
   /**
@@ -1558,9 +3213,11 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
    * links the account for AI Gateway billing: the login callback resolves this user by verified
    * email, then calls here to store the resulting grant. That grant covers billing only: sign-in
    * requests no gadget-facing resources, so any later resource access is authorized separately.
+   * Returns the id of the connected account the grant now backs, so the login callback — which the
+   * gatekeeper keeps for that account's lifetime — can find it again.
    */
   async linkConnectedAccountFromLogin(
-      account: Fetcher<GatekeeperUser>, vendorId: string, expiresAt?: Date): Promise<void> {
+      account: Fetcher<GatekeeperUser>, vendorId: string, expiresAt?: Date): Promise<number> {
     let description = await account.describe();
     let uniqueName = description.uniqueName;
 
@@ -1587,7 +3244,7 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
         existing.credentialExpiresAt = expiresAt;
         existing.credentialsExpired = false;
         this.storage.connectedAccounts.put(existing);
-        return;
+        return existing.id;
       }
     }
 
@@ -1600,6 +3257,7 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
       vendorId,
       credentialExpiresAt: expiresAt,
     });
+    return id;
   }
 
   // Find an existing connected account for the given vendor + identity (uniqueName), excluding
@@ -1656,46 +3314,325 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     let record = this.storage.connectedAccounts.get(accountId);
     if (!record) throw new Error("No such account.");
 
-    // Re-fetch description since the user may have re-authed with different info.
-    record.description = await record.account.describe();
     record.credentialsExpired = false;
     record.credentialExpiresAt = expiresAt;
     this.storage.connectedAccounts.put(record);
+
+    // Re-fetch the description since the user may have re-authed with different info. Best-effort:
+    // the credentials are live either way, and a record still showing as expired over a failed
+    // describe() would send the user back through a reconnect that changes nothing.
+    try {
+      const description = await record.account.describe();
+      // Preserve any expiry or disconnect that happened while fetching metadata.
+      const current = this.storage.connectedAccounts.get(accountId);
+      if (current == null) return;
+      current.description = description;
+      this.storage.connectedAccounts.put(current);
+    } catch (err) {
+      logger.warn("failed to refresh the description of a restored account", {
+        event: "account.describe.refresh.failed", vendorId: record.vendorId, accountId, error: err,
+      });
+    }
+  }
+
+  // --- Connect handoff (see connect-handoff.ts) ---
+
+  /**
+   * Start a connect / reconnect / ensure-resources flow for `accountId`: mints the nonce the Workshop
+   * tab gives the popup (see ConnectFlowStart) and keeps its hash, so completeConnectHandoff can
+   * check that the ticket the flow produces came back through that popup.
+   */
+  async openConnectFlow(accountId: number): Promise<string> {
+    let { secret, hash: nonceHash } = await newSecretToken();
+    let expiresAt = new Date(Date.now() + CONNECT_FLOW_LIFETIME_MS);
+    this.storage.pendingConnectFlows.put({ nonceHash, accountId, expiresAt });
+    await this.#armExpirySweep();
+    return secret.toHex();
+  }
+
+  // Store a finished-but-unconfirmed flow and hand back the ticket its page must present, together
+  // with the flow's nonce, over the initiating user's session. Only the ticket's hash is kept, and
+  // only in this user's DO, so the ticket is redeemable by nobody else (completeConnectHandoff looks
+  // it up in the caller's own DO).
+  async #stagePendingHandoff(
+      record: Omit<PendingHandoffRecord, "ticketHash" | "expiresAt">): Promise<ConnectHandoff> {
+    let targetOrigin = handoffTargetOrigin(this.env);
+    let { secret, hash: ticketHash } = await newSecretToken();
+    let expiresAt = new Date(Date.now() + PENDING_HANDOFF_LIFETIME_MS);
+    this.storage.pendingHandoffs.put({ ...record, ticketHash, expiresAt });
+    await this.#armExpirySweep();
+    return { targetOrigin, ticket: secret.toHex() };
+  }
+
+  /** A gatekeeper finished a connect flow for a reserved account id; stage it until confirmed. */
+  async stagePendingConnect(accountId: number, account: Fetcher<GatekeeperUser>, vendorId: string,
+                            credentialExpiresAt?: Date): Promise<ConnectHandoff> {
+    let description = await account.describe();
+    return this.#stagePendingHandoff({
+      kind: "connect", accountId, credentialExpiresAt, connect: { account, description, vendorId },
+    });
+  }
+
+  /**
+   * A gatekeeper finished a reconnect/ensureResources flow; its credentials stay staged there under
+   * `stageId`, which commitReconnect() names so the ticket activates exactly those credentials.
+   */
+  stagePendingRestore(accountId: number, stageId: string, credentialExpiresAt?: Date)
+      : Promise<ConnectHandoff> {
+    return this.#stagePendingHandoff({ kind: "restore", accountId, stageId, credentialExpiresAt });
+  }
+
+  /**
+   * Redeem a finished flow's handoff. Called by the Workshop's own /connect/handoff page in the popup
+   * over the popup's session; `nonce` proves the popup is the one this user's tab opened for that
+   * flow. The ticket's record is deleted before anything else, so a ticket is single-use however the
+   * rest goes (DO input gates serialize the read and delete) and a wrong nonce still spends it; the
+   * nonce's flow is deleted too, so a nonce cannot be retried against another ticket. A staged
+   * connect the redemption cannot activate is dropped like an unredeemed one, so no grant is left
+   * reachable in a gatekeeper with nothing to revoke it.
+   */
+  async completeConnectHandoff(ticket: string, nonce: string): Promise<void> {
+    let [ticketHash, nonceHash] =
+        await Promise.all([hashPresentedSecret(ticket), hashPresentedSecret(nonce)]);
+    let record: PendingHandoffRecord | undefined;
+    if (ticketHash !== undefined) {
+      record = this.storage.pendingHandoffs.get(ticketHash);
+      if (record) this.storage.pendingHandoffs.delete(ticketHash);
+    }
+    let flow: PendingConnectFlow | undefined;
+    if (nonceHash !== undefined) {
+      flow = this.storage.pendingConnectFlows.get(nonceHash);
+      if (flow) this.storage.pendingConnectFlows.delete(nonceHash);
+    }
+    let now = Date.now();
+    if (!record || record.expiresAt.getTime() <= now ||
+        !flow || flow.expiresAt.getTime() <= now || flow.accountId !== record.accountId) {
+      if (record) await this.#dropPendingConnect(record);
+      throw new Error("This connection attempt has expired. Please try again.");
+    }
+
+    if (record.kind === "connect") {
+      if (!record.connect) throw new Error("Corrupt pending connection.");
+      try {
+        await this.putConnectedAccount({
+          id: record.accountId, ...record.connect, credentialExpiresAt: record.credentialExpiresAt,
+        });
+      } catch (err) {
+        await this.#dropPendingConnect(record);
+        throw err;
+      }
+      logger.info("account connected", {
+        event: "account.connect.completed", vendorId: record.connect.vendorId,
+        accountId: record.accountId,
+      });
+    } else {
+      let account = this.storage.connectedAccounts.get(record.accountId);
+      if (!account) throw new Error("No such account.");
+      if (record.stageId === undefined) throw new Error("Corrupt pending reconnect.");
+      // A failed commit changed nothing live, and the gatekeeper's stage expires on its own.
+      await account.account.commitReconnect(record.stageId);
+      await this.markCredentialsRestored(record.accountId, record.credentialExpiresAt);
+      logger.info("account credentials restored", {
+        event: "account.reconnect.completed", vendorId: account.vendorId,
+        accountId: record.accountId,
+      });
+    }
+  }
+
+  // Drop a pending handoff that will never activate. A staged connect holds a victim's (or just an
+  // abandoned) grant in a reachable gatekeeper DO, so it is revoked, best-effort. A staged restore
+  // left nothing live: the gatekeeper's staged credentials stop being committable on their own
+  // (commitStagedCredentials refuses an expired stage), though they stay stored until the next
+  // reconnect overwrites them; deleting them from here is a follow-up.
+  async #dropPendingConnect(pending: PendingHandoffRecord): Promise<void> {
+    if (pending.kind === "connect" && pending.connect) {
+      try {
+        await pending.connect.account.revoke();
+      } catch (err) {
+        logger.warn("failed to revoke unconfirmed connection", {
+          event: "connect.handoff.revoke.failed", vendorId: pending.connect.vendorId,
+          accountId: pending.accountId, error: err,
+        });
+      }
+    }
+    logger.info("unconfirmed connection dropped", {
+      event: "connect.handoff.expired", handoffKind: pending.kind, accountId: pending.accountId,
+    });
+  }
+
+  #dropPendingDeviceHandoff(pending: PendingDeviceHandoffRecord): void {
+    this.storage.pendingDeviceHandoffs.delete(pending.stateHash);
+    if (pending.sessionTokenId) this.storage.sessions.delete(pending.sessionTokenId);
+  }
+
+  // Arm the alarm for the soonest pending expiry, including device sessions and picker selections.
+  async #armExpirySweep(): Promise<void> {
+    let scheduled = await this.ctx.storage.getAlarm();
+    let next: number | undefined;
+    let consider = (at: number) => { if (next === undefined || at < next) next = at; };
+    if (this.#notificationChats.size) {
+      // Other activity must not postpone an outstanding retry; a fired alarm can schedule anew.
+      consider(Math.min(scheduled ?? Infinity, Date.now() + 30_000));
+    }
+    let badgeRetry = this.storage.notificationBadge.get().retryAt;
+    if (badgeRetry !== undefined) consider(badgeRetry);
+    for (let flow of this.storage.pendingConnectFlows.list()) consider(flow.expiresAt.getTime());
+    for (let pending of this.storage.pendingDeviceHandoffs.list()) {
+      consider(pending.expiresAt.getTime());
+    }
+    for (let session of this.storage.sessions.list()) {
+      if (session.expiresAt) consider(session.expiresAt.getTime());
+    }
+    for (let selection of this.storage.pendingUserSelections.list()) {
+      consider(selection.expiresAt.getTime());
+    }
+    try {
+      for (let pending of this.storage.pendingHandoffs.list()) consider(pending.expiresAt.getTime());
+    } catch (err) {
+      // A record whose stub no longer deserializes (its Worker was unbound) fails the listing, and
+      // without a keys-only listing it cannot be deleted either. Staging a new connect must not
+      // depend on listing old ones, so arm a retry instead: one warning per lifetime for this user
+      // until the Worker is bound again, while the grant the record holds is reachable by nobody.
+      logger.warn("failed to list pending handoffs", {
+        event: "connect.handoff.arm.failed", error: err,
+      });
+      consider(Date.now() + PENDING_HANDOFF_LIFETIME_MS);
+    }
+    if (next === undefined) {
+      await this.ctx.storage.deleteAlarm();
+    } else {
+      await this.ctx.storage.setAlarm(Math.max(1, next));
+    }
+  }
+
+  /**
+   * Drop unconfirmed connect handoffs, abandoned connect flows and picker selections, and expired
+   * device handoffs and sessions. Device handoff cleanup also deletes its unactivated session.
+   */
+  async alarm(): Promise<void> {
+    // A stalled workspace/push service must not prevent unrelated auth expiry cleanup.
+    let deliveries = Promise.allSettled([this.#deliverNotifications(), this.#flushBadge()]);
+    let now = Date.now();
+    let expiredFlows = Array.from(this.storage.pendingConnectFlows.list())
+        .filter(flow => flow.expiresAt.getTime() <= now);
+    for (let flow of expiredFlows) this.storage.pendingConnectFlows.delete(flow.nonceHash);
+    let expiredSelections = Array.from(this.storage.pendingUserSelections.list())
+        .filter(selection => selection.expiresAt.getTime() <= now);
+    for (let selection of expiredSelections) {
+      this.storage.pendingUserSelections.delete(selection.ticketHash);
+    }
+    let expired: PendingHandoffRecord[] = [];
+    try {
+      for (let pending of this.storage.pendingHandoffs.list()) {
+        if (pending.expiresAt.getTime() <= now) expired.push(pending);
+      }
+    } catch (err) {
+      // Same failure mode as #connectedAccountRecords: a stub for a Worker that is no longer bound
+      // fails to deserialize. Leave the sweep for next time (#armExpirySweep bounds the retry).
+      logger.warn("failed to list pending handoffs", {
+        event: "connect.handoff.sweep.failed", error: err,
+      });
+    }
+    for (let pending of expired) {
+      this.storage.pendingHandoffs.delete(pending.ticketHash);
+      await this.#dropPendingConnect(pending);
+    }
+    for (let pending of Array.from(this.storage.pendingDeviceHandoffs.list())) {
+      if (pending.expiresAt.getTime() <= now) this.#dropPendingDeviceHandoff(pending);
+    }
+    for (let session of Array.from(this.storage.sessions.list())) {
+      if ((session.expiresAt?.getTime() ?? Infinity) <= now) {
+        this.storage.sessions.delete(session.tokenId);
+      }
+    }
+    await this.#armExpirySweep();
+    for (let result of await deliveries) if (result.status === "rejected") {
+      // The durable outbox already has a retry alarm; don't also trigger platform alarm retries.
+      logger.warn("notification delivery deferred", {event: "notification.delivery.deferred", error: result.reason});
+    }
   }
 
   async getGatekeeperClassFor(accountId: number, url: string)
       : Promise<{class: DurableObjectClass<Gatekeeper<any>>, vendorId: string,
-                  typeUrlPattern: string}> {
+                  typeUrlPattern: string, resourceTypeId?: string}> {
     let account = this.storage.connectedAccounts.get(accountId);
     if (!account) throw new Error("No such account.");
     let {class: cls, resource} = await account.account.getGatekeeperClassFor(url);
+    await this.#assertResourceEnabled(account.vendorId, resource);
+    return {class: cls, vendorId: account.vendorId, typeUrlPattern: resource.urlPattern,
+      resourceTypeId: resource.id};
+  }
 
-    // Block whole gatekeepers + disabled resources at this single core-side chokepoint where a
-    // resourceUrl becomes a capability (reached only via the user/UI-facing Overseer.newGatekeeper
-    // and blueprint instantiation — never from gadget or agent code).
-    let config = await readAdminConfig(this.env);
-    let vendorId = account.vendorId.toLowerCase();
-    if (config.disabledGatekeepers.includes(vendorId)) {
-      throw new Error(
-          `The "${account.vendorId}" gatekeeper is disabled on this deployment by an administrator.`);
+  /**
+   * Mint a gatekeeper class simulating a new resource of a creatable type (see
+   * GatekeeperVendor.createResource()). It belongs to no account; the returned `action` is the
+   * creation to queue. A suggested `configuration` must be a URL, for a type that describes one
+   * (see SupportedResource.creationConfigurationDescription).
+   */
+  async createResourceGatekeeper(
+      vendorId: string, resourceTypeId: string | undefined, title: string,
+      legacyUrlPattern?: string, configuration?: string)
+      : Promise<{class: DurableObjectClass<Gatekeeper<any>>, typeUrlPattern: string,
+                  resourceTypeId?: string, action: ActionDescription}> {
+    let vendor = this.vendors.get(vendorId);
+    if (!vendor) throw new Error(`Unknown vendor "${vendorId}".`);
+    let advertised = findResourceType(
+        await vendor.getSupportedResources({ userId: this.storage.profile.get().id }),
+        resourceTypeId, legacyUrlPattern);
+    if (!advertised?.creatable) {
+      throw new Error(`This vendor does not advertise creation of "${resourceTypeId ?? legacyUrlPattern}". ` +
+          "Call listConnectableResources to see the available creations.");
     }
+    let takes = advertised.creationConfigurator && advertised.creationConfigurationDescription;
+    if (configuration !== undefined && !takes) {
+      throw new Error(`A new ${advertised.title} takes no configuration. Leave configuration out.`);
+    }
+    if (configuration !== undefined && !URL.canParse(configuration)) {
+      throw new Error(`configuration must be ${takes}.`);
+    }
+    await this.#assertResourceEnabled(vendorId, advertised);
+    let {class: cls, resource, action} = await (vendor as unknown as ResourceCreatorStub)
+        .createResource(getResourceTypeId(advertised), title);
+    if (getResourceTypeId(resource) !== getResourceTypeId(advertised)) {
+      throw new Error("Created resource type does not match the requested type.");
+    }
+    return {class: cls, typeUrlPattern: resource.urlPattern,
+      resourceTypeId: resource.id, action};
+  }
 
-    // Blocking here prevents minting a new capability to a disabled resource even if the request
-    // bypasses the (separately filtered) picker/agent listings.
-    if (isResourceDisabled(config, vendorId, resource.urlPattern)) {
+  // Block whole gatekeepers + disabled resources at the core-side chokepoints where a gatekeeper
+  // class is minted (reached only via the user/UI-facing Overseer.newGatekeeper, blueprint
+  // instantiation, and the agent's createExternalResource -- never from gadget code). An ambient
+  // gatekeeper an admin set to "disabled" is blocked here too. Blocking here prevents minting a
+  // capability to a disabled resource even if the request bypasses the (separately filtered)
+  // picker/agent listings.
+  async #assertResourceEnabled(vendorId: string, resource: SupportedResource) {
+    let config = await readAdminConfig(this.env);
+    let normalized = vendorId.toLowerCase();
+    if (config.disabledGatekeepers.includes(normalized) ||
+        ambientGatekeeperMode(config, normalized) === "disabled") {
+      throw new Error(
+          `The "${vendorId}" gatekeeper is disabled on this deployment by an administrator.`);
+    }
+    // Only legacy restrictions need the vendor catalog to distinguish a removed pattern from a
+    // type narrowed out of this account's list. ID-only policy checks need no additional RPC.
+    let advertised = config.disabledResources[normalized]?.length
+      ? await this.vendors.get(normalized)!.getSupportedResources({ userId: this.storage.profile.get().id })
+      : [resource];
+    if (isResourceDisabled(config, normalized, resource, advertised)) {
       throw new Error(
           `The "${resource.title}" resource is disabled on this deployment by an administrator.`);
     }
-
-    return {class: cls, vendorId: account.vendorId, typeUrlPattern: resource.urlPattern};
   }
 
   /**
    * Mint a verifier from one of THIS user's connected accounts, identified by accountId. The
-   * overseer passes the returned verifier to a gatekeeper's `addObserver()` so the gatekeeper can
-   * check whether this user is allowed to observe the data read through it. Returns null if the
-   * account no longer exists (or never existed). Throws if the account belongs to a different
-   * vendor (not a legitimate UI state — only reachable by bypassing client-side filtering).
+   * overseer passes the returned verifier to a gatekeeper's `addObserver()` or
+   * `verifyObserverAccess()` so the gatekeeper can check whether this user is allowed to observe
+   * the data read through it, or to a gatekeeper's `applyCreation()` to create the resource in
+   * this account. Returns null if the account no longer exists (or never existed). Throws if the
+   * account belongs to a different vendor (not a legitimate UI state — only reachable by bypassing
+   * client-side filtering).
    *
    * Account *selection* (which of the user's accounts to use for a given binding) is done by the
    * frontend; this method validates and resolves a chosen account to its verifier.
@@ -1712,6 +3649,39 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
       throw new Error("Invalid account selection for this service.");
     }
     return await account.account.getVerifier();
+  }
+
+  // All currently eligible accounts this selected user has with the requested vendor. The
+  // gatekeeper, not the Workshop, decides what zero or multiple accounts mean for its operation.
+  async #eligibleGatekeeperAccounts(vendorId: string): Promise<ConnectedAccountRecord[]> {
+    if (!this.storage.created.get()) return [];
+    vendorId = vendorId.toLowerCase();
+
+    let config = await readAdminConfig(this.env);
+    if (config.disabledGatekeepers.includes(vendorId)) return [];
+
+    await this.#ensureAutoProvisionedAccounts();
+
+    return [...this.#connectedAccountRecords()].filter((record) =>
+      record.vendorId === vendorId && areCredentialsValid(record) &&
+      (!record.autoProvisioned || ambientGatekeeperMode(config, vendorId) !== "disabled")
+    );
+  }
+
+  /**
+   * Return every currently eligible account belonging to this selected user and
+   * vendor, each with its own identity capability and the user's fresh
+   * display-name snapshot. Returns an empty array when none qualify; does not
+   * choose between multiple accounts. Accounts are resolved at redemption time
+   * and need not be the same accounts the user had when the ticket was minted.
+   */
+  async selectableGatekeeperUsers(vendorId: string): Promise<RedeemedGatekeeperUserSelection[]> {
+    let accounts = await this.#eligibleGatekeeperAccounts(vendorId);
+    if (accounts.length === 0) return [];
+    let profile = { displayName: this.storage.profile.get().name };
+    return Promise.all(accounts.map(async account => ({
+      verifier: await account.account.getVerifier(), profile,
+    })));
   }
 
   /**
@@ -1739,16 +3709,13 @@ export class GatekeeperConnectCallbackImpl
     return this.ctx.exports.UserDurableObject.get(userId);
   }
 
-  async complete(account: Fetcher<GatekeeperUser>, expiresAt?: Date): Promise<void> {
-    let userStub = this.#getUserStub();
+  complete(account: Fetcher<GatekeeperUser>, expiresAt?: Date): Promise<ConnectHandoff> {
+    let {accountId, vendorId} = this.ctx.props;
+    return this.#getUserStub().stagePendingConnect(accountId, account, vendorId, expiresAt);
+  }
 
-    await userStub.putConnectedAccount({
-      id: this.ctx.props.accountId,
-      account,
-      description: await account.describe(),
-      vendorId: this.ctx.props.vendorId,
-      credentialExpiresAt: expiresAt,
-    });
+  reconnectComplete(stageId: string, expiresAt?: Date): Promise<ConnectHandoff> {
+    return this.#getUserStub().stagePendingRestore(this.ctx.props.accountId, stageId, expiresAt);
   }
 
   async credentialsExpired(): Promise<void> {
@@ -1759,6 +3726,37 @@ export class GatekeeperConnectCallbackImpl
   async credentialsRestored(expiresAt?: Date): Promise<void> {
     let userStub = this.#getUserStub();
     await userStub.markCredentialsRestored(this.ctx.props.accountId, expiresAt);
+  }
+}
+
+type GatekeeperUserSelectionExchangeProps = {
+  selectorUserId: string;
+  appAccountId: number;
+};
+
+/**
+ * The capability exposed to a gatekeeper app for redeeming user selection
+ * tickets (AppUiContext.userSelectionExchange). Its props contain the selecting
+ * user's ID and the one gatekeeper account startAccountAppUi was called on.
+ * Every ticket is redeemed against that scope, so the capability cannot resolve
+ * anything that the Workshop did not mint for it.
+ */
+@validateRpc()
+export class GatekeeperUserSelectionExchangeImpl
+    extends WorkerEntrypoint<Cloudflare.Env, GatekeeperUserSelectionExchangeProps>
+    implements GatekeeperUserSelectionExchange {
+  /**
+   * RPC validation is skipped for the same reason every gatekeeper's
+   * getVerifier() skips it: the generated return validator wraps the native
+   * Fetcher in a Proxy that Workers RPC then refuses to serialize. The ticket
+   * itself is checked by hashPresentedSecret before it is looked up.
+   */
+  @skipRpcValidation()
+  redeem(ticket: string): Promise<RedeemedGatekeeperUserSelection[]> {
+    let { selectorUserId, appAccountId } = this.ctx.props;
+    let users = this.ctx.exports.UserDurableObject;
+    return users.get(users.idFromString(selectorUserId))
+        .redeemGatekeeperUserSelection(appAccountId, ticket);
   }
 }
 

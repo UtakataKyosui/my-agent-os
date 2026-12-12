@@ -3,22 +3,26 @@ import { Switch, useKumoToastManager } from '@cloudflare/kumo'
 import { CaretRight, Check, Eye, Lightning, ShieldCheck } from '@phosphor-icons/react'
 import { RpcStub } from 'capnweb'
 import { ActionLogEntry, Overseer, actionChangeTime } from '@gadgets/workshop-shared/api'
-import { ActionKind } from '@gadgets/workshop-shared/gatekeeper'
 import { GatekeeperIcon } from './components/GatekeeperIcon'
-import { HookToggle } from './components/HookToggle'
-import { AlwaysApproveButton, ResolveButton } from './components/ResolveButton'
+import { HookToggle, hookToggleFailureToast } from './components/HookToggle'
 import { WorkshopButton } from './components/WorkshopControls'
 import { useActions } from './useActions'
 import { useActionHistory } from './useActionHistory'
 import type { HistoryViewFilter } from './useActionHistory'
 import { useAutoApproval, autoApprovalKey, type AutoApprovalEntry } from './useAutoApproval'
-import { useAlwaysApproveTag } from './useAlwaysApproveTag'
+import type { AutoApprovalChannel } from './features/approvals/autoApprovalChannel'
 import { useAuthenticatedApi } from './AuthContext'
 import { useAvatar } from './useAvatar'
 import { useVendorBranding } from './useVendorBranding'
 import { useResolveAction } from './useResolveAction'
 import { safeExternalUrl } from './utils/safeExternalUrl'
-import AutoApproveConfirmDialog from './components/AutoApproveConfirmDialog'
+import { ReviewRequest } from './features/approvals/ReviewRequest'
+import { ActionFields, entryFields } from './components/ActionFields'
+import { StagedChangesBar } from './features/approvals/StagedChangesBar'
+import {
+  awaitsSave, chatBranchPending, unsavedConnections, OUTCOME_UNKNOWN_COPY,
+} from './features/approvals/pendingChangeGroups'
+import type { ChatWithChanges } from './features/approvals/chatsWithChanges'
 
 export type ActivityView = 'review' | 'history' | 'auto'
 
@@ -26,12 +30,18 @@ const PANE_BAR = 'flex h-9 flex-shrink-0 items-center border-b border-kumo-line'
 
 interface ActivityProps {
   overseer: RpcStub<Overseer>
+  // True once the workspace has read restricted data (WorkspaceMetadata.containsRestrictedData).
+  // Every request is then reviewed in full, and the rules are shown as suspended but stay
+  // revocable.
+  restricted?: boolean
   view: ActivityView
   onViewChange: (view: ActivityView) => void
-  onAutoApproveChange?: () => void
-  // Bumped when a rule is enabled from somewhere else (a pending row in chat), so the rule list
-  // reflects it without being reopened.
-  autoApproveReloadTrigger?: number
+  // A chat's requests are accepted with its changes, so the review tab lists each chat with
+  // changes waiting, which opens in the chat panel, and what staging holds.
+  chats: readonly ChatWithChanges[]
+  onOpenChat: (chatId: number) => void
+  // Shared with the chat: a rule changed here has to reach the tray's own list.
+  autoApproval?: AutoApprovalChannel
 }
 
 /** Pending-status copy while the pending set is still being gathered (also in the popover). */
@@ -57,15 +67,6 @@ function formatFullDate(date: Date): string {
     hour: 'numeric',
     minute: '2-digit',
   })
-}
-
-export function formatRelativeTime(date: Date): string {
-  const minutes = Math.floor(Math.max(0, Date.now() - new Date(date).getTime()) / 60_000)
-  if (minutes < 1) return 'just now'
-  if (minutes < 60) return `${minutes}m ago`
-  const hours = Math.floor(minutes / 60)
-  if (hours < 24) return `${hours}h ago`
-  return `${Math.floor(hours / 24)}d ago`
 }
 
 function startOfDay(date: Date): number {
@@ -95,6 +96,10 @@ function activityStatus(
       : { label: 'Disabled', dotClass: 'bg-kumo-inactive', textClass: 'text-kumo-subtle' }
   }
   if (record.state === 'pending') {
+    // Accepted while its resource was unsaved, and waiting on the resource being saved.
+    if (record.accepted) {
+      return { label: 'Accepted', dotClass: 'bg-kumo-brand', textClass: 'text-kumo-strong' }
+    }
     return { label: 'Pending', dotClass: 'bg-kumo-brand', textClass: 'text-kumo-strong' }
   }
   if (record.state === 'rejected') {
@@ -152,26 +157,23 @@ function ActivityNotice({ icon, title, description, children }: {
 
 export default function Activity({
   overseer,
+  restricted,
   view,
   onViewChange,
-  onAutoApproveChange,
-  autoApproveReloadTrigger,
+  chats,
+  onOpenChat,
+  autoApproval,
 }: ActivityProps) {
   const { status: pendingStatus, pending: pendingActions } = useActions(overseer)
   const [historyFilter, setHistoryFilter] = useState<HistoryViewFilter>('all')
   const [processingActions, setProcessingActions] = useState<Set<number>>(new Set())
   const [togglingHooks, setTogglingHooks] = useState<Set<number>>(new Set())
   const [expandedActionId, setExpandedActionId] = useState<number | null>(null)
-  const [confirmAutoApprove, setConfirmAutoApprove] = useState<{
-    actionId: number
-    gatekeeperId: number
-    resourceTitle: string
-    actionKind: ActionKind
-    actionLabel: string
-  } | null>(null)
+
   const toasts = useKumoToastManager()
 
   const history = useActionHistory(overseer, historyFilter, view === 'history')
+  const unsavedResources = useMemo(() => unsavedConnections(pendingActions), [pendingActions])
 
   // Grouped by day in id order (newest first). A day label can repeat when resolution order
   // differs from creation order — accepted for a paged, creation-ordered log.
@@ -186,7 +188,7 @@ export default function Activity({
     return groups
   }, [history.entries])
 
-  const resolveAction = useResolveAction(overseer, setProcessingActions)
+  const { resolveAction, creationAccountModal } = useResolveAction(overseer, setProcessingActions)
 
   const handleToggleHook = async (hookId: number, enabled: boolean) => {
     setTogglingHooks(previous => new Set(previous).add(hookId))
@@ -195,7 +197,7 @@ export default function Activity({
       else await overseer.disableHook(hookId)
     } catch (error) {
       console.error('Failed to toggle hook:', error)
-      toasts.add({ title: `Failed to ${enabled ? 'enable' : 'disable'} hook`, variant: 'error' })
+      toasts.add(hookToggleFailureToast(enabled, error))
     } finally {
       setTogglingHooks(previous => {
         const next = new Set(previous)
@@ -205,70 +207,11 @@ export default function Activity({
     }
   }
 
-  const { alwaysApproveTag, isTagAutoApproved } =
-    useAlwaysApproveTag(overseer, setProcessingActions, onAutoApproveChange)
-
   const toggleExpanded = (id: number) => {
     setExpandedActionId(previous => (previous === id ? null : id))
   }
 
-  function renderReviewContent(): ReactNode {
-    if (pendingActions.length > 0) {
-      return (
-        <>
-          <div className={`${PANE_BAR} gap-2 px-5`}>
-            <span className="text-[12.5px] font-medium leading-[17px] tracking-[-0.15px] text-kumo-default">
-              {pendingActions.length} {pendingActions.length === 1 ? 'request' : 'requests'} waiting
-            </span>
-            <span className="ml-auto text-[11.5px] leading-[17px] text-kumo-inactive">Oldest first</span>
-          </div>
-          <div className="min-h-0 flex-1 overflow-auto">
-            {pendingActions.map(record => {
-              const autoApproveTarget =
-                record.type === 'action' && record.gatekeeperId !== undefined &&
-                record.description.actionKind !== undefined &&
-                record.description.autoApprovable === true
-                  ? {
-                      actionId: record.id,
-                      gatekeeperId: record.gatekeeperId,
-                      resourceTitle: record.resourceTitle,
-                      actionKind: record.description.actionKind,
-                      actionLabel: record.description.title,
-                    }
-                  : undefined
-              return (
-                <ReviewRequest
-                  key={record.id}
-                  record={record}
-                  expanded={expandedActionId === record.id}
-                  processing={processingActions.has(record.id)}
-                  onToggle={() => toggleExpanded(record.id)}
-                  onApprove={() => void resolveAction(record.id, 'approve')}
-                  onReject={() => void resolveAction(record.id, 'deny')}
-                  onAlwaysApprove={
-                    autoApproveTarget &&
-                    !isTagAutoApproved(autoApproveTarget.gatekeeperId, autoApproveTarget.actionKind.tag)
-                      ? () => setConfirmAutoApprove(autoApproveTarget)
-                      : undefined
-                  }
-                />
-              )
-            })}
-            {pendingStatus === 'checking' && (
-              <p className="m-0 px-5 py-3 text-center text-[12px] leading-4 text-kumo-inactive">
-                Still checking older activity…
-              </p>
-            )}
-            {pendingStatus === 'error' && (
-              <p className="m-0 px-5 py-3 text-center text-[12px] leading-4 text-kumo-inactive">
-                Could not finish checking for requests — reload the page to try again.
-              </p>
-            )}
-          </div>
-        </>
-      )
-    }
-
+  function renderNothingToReview(): ReactNode {
     if (pendingStatus === 'checking') {
       return (
         <div className="flex flex-1 items-center justify-center text-[13px] text-kumo-subtle">
@@ -290,12 +233,137 @@ export default function Activity({
       <ActivityNotice
         icon={<Check size={17} weight="bold" />}
         title="Nothing to review"
-        description="Requests that need your approval show up here and in the workspace header."
       >
         <WorkshopButton className="mt-4" onClick={() => onViewChange('history')}>
           View history
         </WorkshopButton>
       </ActivityNotice>
+    )
+  }
+
+  // A chat's requests are accepted with its code, in the chat, so the review tab lists the chats
+  // rather than their requests. What staging holds belongs to no chat, so it is reviewed here:
+  // accepted or discarded as a whole, or denied one at a time.
+  //
+  // A resource an agent created stays unsaved after its chat is accepted, with the changes
+  // accepted on it, until someone saves it to an account. It has left the chat, so it is saved
+  // here, and what was accepted on it can still be denied.
+  function renderReviewContent(): ReactNode {
+    const staged = chatBranchPending(pendingActions, null)
+    const unsaved = unsavedResources
+    const toSave = [...unsaved.values()].flatMap(creation => {
+      const accepted = pendingActions.filter(record =>
+        record.gatekeeperId === creation.gatekeeperId && record.id !== creation.id &&
+        awaitsSave(record, unsaved))
+      return awaitsSave(creation, unsaved) || accepted.length > 0 ? [{ creation, accepted }] : []
+    })
+    const count = chats.length + (staged.length > 0 ? 1 : 0) + toSave.length
+    if (count === 0) {
+      return renderNothingToReview()
+    }
+    return (
+      <>
+        <div className={`${PANE_BAR} gap-2 px-5`}>
+          <span className="text-[12.5px] font-medium leading-[17px] tracking-[-0.15px] text-kumo-default">
+            {count} with changes to review
+          </span>
+        </div>
+        <div className="min-h-0 flex-1 overflow-auto">
+          {staged.length > 0 && (
+            <section aria-label="Held changes">
+              <StagedChangesBar
+                overseer={overseer}
+                requests={staged}
+                blocked={pendingStatus === 'ready' ? undefined
+                  : pendingStatus === 'error' ? PENDING_ERROR_COPY : PENDING_CHECKING_COPY}
+              />
+              {staged.map(record => (
+                <div key={record.id}>
+                  {record.type === 'action' && record.applyError && (
+                    <p role="alert" className="m-0 px-5 pt-2 text-[11.5px] leading-4 text-kumo-danger">
+                      Could not apply: {record.applyError.message}
+                      {record.applyError.outcomeUnknown && ` ${OUTCOME_UNKNOWN_COPY}`}
+                    </p>
+                  )}
+                  <ReviewRequest
+                    record={record}
+                    restricted={restricted}
+                    expanded={expandedActionId === record.id}
+                    processing={processingActions.has(record.id)}
+                    onToggle={() => toggleExpanded(record.id)}
+                    decide={{ onReject: () => void resolveAction(record, 'deny') }}
+                  />
+                </div>
+              ))}
+            </section>
+          )}
+          {toSave.length > 0 && (
+            <section aria-label="Unsaved resources">
+              <h3 className="sticky top-0 m-0 border-b border-kumo-line bg-kumo-base/90 px-5 py-1 text-[11px] font-medium uppercase tracking-[0.06em] text-kumo-inactive backdrop-blur-sm">
+                Unsaved resources
+              </h3>
+              {toSave.map(({ creation, accepted }) => (
+                <div key={creation.id}>
+                  <ReviewRequest
+                    record={creation}
+                    restricted={restricted}
+                    expanded={expandedActionId === creation.id}
+                    processing={processingActions.has(creation.id)}
+                    onToggle={() => toggleExpanded(creation.id)}
+                    decide={{
+                      onApprove: awaitsSave(creation, unsaved)
+                        ? () => void resolveAction(creation, 'approve')
+                        : undefined,
+                      approveLabel: 'Save to account',
+                      onReject: () => void resolveAction(creation, 'deny'),
+                    }}
+                  />
+                  {accepted.map(record => (
+                    <div key={record.id} className="pl-4">
+                      {record.type === 'action' && record.accepted && (
+                        <p className="m-0 px-5 pt-2 text-[11.5px] leading-4 text-kumo-inactive">
+                          {record.accepted.autoApproved
+                            ? `Accepted automatically for ${record.accepted.by.name}`
+                            : `Accepted by ${record.accepted.by.name}`}
+                        </p>
+                      )}
+                      <ReviewRequest
+                        record={record}
+                        restricted={restricted}
+                        showResource={false}
+                        expanded={expandedActionId === record.id}
+                        processing={processingActions.has(record.id)}
+                        onToggle={() => toggleExpanded(record.id)}
+                        decide={{ onReject: () => void resolveAction(record, 'deny') }}
+                      />
+                    </div>
+                  ))}
+                </div>
+              ))}
+            </section>
+          )}
+          {chats.length > 0 && (
+            <section>
+              <h3 className="sticky top-0 m-0 border-b border-kumo-line bg-kumo-base/90 px-5 py-1 text-[11px] font-medium uppercase tracking-[0.06em] text-kumo-inactive backdrop-blur-sm">
+                Chats
+              </h3>
+              {chats.map(chat => (
+                <ChatChangesRow key={chat.id} chat={chat} onOpen={() => onOpenChat(chat.id)} />
+              ))}
+            </section>
+          )}
+          {pendingStatus === 'checking' && (
+            <p className="m-0 px-5 py-3 text-center text-[12px] leading-4 text-kumo-inactive">
+              Still checking for held requests…
+            </p>
+          )}
+          {pendingStatus === 'error' && (
+            <p className="m-0 px-5 py-3 text-center text-[12px] leading-4 text-kumo-inactive">
+              Could not finish checking for held requests — reload the page to try again.
+            </p>
+          )}
+        </div>
+      </>
     )
   }
 
@@ -423,7 +491,14 @@ export default function Activity({
           </>
         )
       case 'auto':
-        return <AutoApprovalPanel overseer={overseer} reloadTrigger={autoApproveReloadTrigger} />
+        return (
+          <AutoApprovalPanel
+            overseer={overseer}
+            restricted={restricted}
+            reloadTrigger={autoApproval?.reloadTrigger}
+            onChanged={autoApproval?.changed}
+          />
+        )
     }
   }
 
@@ -431,42 +506,48 @@ export default function Activity({
     <div className="flex h-full flex-col bg-kumo-base">
       {renderActivityContent()}
 
-      {confirmAutoApprove && (
-        <AutoApproveConfirmDialog
-          open
-          actionLabel={confirmAutoApprove.actionLabel}
-          resourceTitle={confirmAutoApprove.resourceTitle}
-          isProcessing={processingActions.has(confirmAutoApprove.actionId)}
-          onOpenChange={open => { if (!open) setConfirmAutoApprove(null) }}
-          onConfirm={async () => {
-            const { actionId, gatekeeperId, actionKind } = confirmAutoApprove
-            if (await alwaysApproveTag(actionId, gatekeeperId, actionKind)) {
-              setConfirmAutoApprove(null)
-            }
-          }}
-        />
-      )}
+      {creationAccountModal}
     </div>
   )
 }
 
 function AutoApprovalPanel({
   overseer,
+  restricted,
   reloadTrigger,
+  onChanged,
 }: {
   overseer: RpcStub<Overseer>
+  restricted?: boolean
   reloadTrigger?: number
+  /** Reports that a change made here has settled; see `AutoApprovalChannel`. */
+  onChanged?: () => void
 }) {
   const { entries, isLoading, loadError, pending, refresh, setEnabled } = useAutoApproval(overseer)
   const { authenticatedApi } = useAuthenticatedApi()
   const vendorBranding = useVendorBranding(authenticatedApi)
 
-  const previousReloadTrigger = useRef(reloadTrigger)
+  // No channel means no other surface to hear from, so the panel only ever reloads its own way.
+  const trigger = reloadTrigger ?? 0
+  const previousReloadTrigger = useRef(trigger)
+  // A change made here has already re-read the list on its way out, and its own end of the
+  // channel bumps the trigger for everyone else. Reacting to that bump would read the list a
+  // second time for no new answer.
+  //
+  // Counted rather than flagged, because several completions can land in one React batch. A
+  // flag would swallow the whole advance, so a change made on another surface alongside this
+  // panel's own would go unread: the rule it granted would stay invisible here, and so could not
+  // be revoked from this list, until something else happened to refresh it.
+  const changedHere = useRef(0)
   useEffect(() => {
-    if (reloadTrigger === previousReloadTrigger.current) return
-    previousReloadTrigger.current = reloadTrigger
+    const advance = trigger - previousReloadTrigger.current
+    if (advance <= 0) return
+    previousReloadTrigger.current = trigger
+    const ours = Math.min(changedHere.current, advance)
+    changedHere.current -= ours
+    if (ours === advance) return
     void refresh()
-  }, [reloadTrigger, refresh])
+  }, [trigger, refresh])
 
   const groups = useMemo(() => {
     const byConnection = new Map<
@@ -527,7 +608,7 @@ function AutoApprovalPanel({
         <p className="m-0 min-w-0 flex-1 truncate text-[12.5px] leading-[17px] tracking-[-0.2px] text-kumo-subtle">
           {loadError
             ? 'Some auto-approval options could not be loaded.'
-            : 'Actions agents may take without asking. Everything else waits for your review.'}
+            : 'Actions agents may take without asking in chats in Review. Everything else waits for your review.'}
         </p>
         {loadError && (
           <button
@@ -567,19 +648,30 @@ function AutoApprovalPanel({
                       {entry.actionKind.label}
                     </span>
                     <span className="mt-0.5 block text-[12px] leading-4 tracking-[-0.2px] text-kumo-inactive">
-                      {entry.orphaned
-                        ? 'This connection no longer offers this action; the rule still applies.'
-                        : entry.enabled
-                          ? 'Applied without asking'
-                          : 'Waits for your approval'}
+                      {restricted
+                        // Rules don't apply while restricted; say so, but keep them revocable.
+                        ? "Won't apply: this workspace has read sensitive data, so actions always require manual approval."
+                        : entry.orphaned
+                          ? 'This connection no longer offers this action; the rule still applies.'
+                          : entry.enabled
+                            ? 'Applied without asking'
+                            : 'Waits for your approval'}
                     </span>
                   </span>
                   <Switch
                     size="sm"
                     checked={entry.enabled}
-                    disabled={busy}
+                    // A rule never fires while restricted, so enabling one is pointless; disabling
+                    // must stay possible.
+                    disabled={busy || (restricted === true && !entry.enabled)}
                     aria-label={`${entry.enabled ? 'Disable' : 'Enable'} auto-approval for ${entry.actionKind.label}`}
-                    onCheckedChange={enabled => void setEnabled(entry, enabled)}
+                    // Toggling here is the only way to turn a rule off, and the chat tray
+                    // labels its requests from this same list, so it has to be told.
+                    onCheckedChange={enabled =>
+                      void setEnabled(entry, enabled).finally(() => {
+                        changedHere.current += 1
+                        onChanged?.()
+                      })}
                   />
                 </div>
               )
@@ -591,72 +683,30 @@ function AutoApprovalPanel({
   )
 }
 
-function ReviewRequest({
-  record,
-  expanded,
-  processing,
-  onToggle,
-  onApprove,
-  onReject,
-  onAlwaysApprove,
-}: {
-  record: ActionLogEntry
-  expanded: boolean
-  processing: boolean
-  onToggle: () => void
-  onApprove: () => void
-  onReject: () => void
-  onAlwaysApprove?: () => void
-}) {
-  const resourceUrl = safeExternalUrl(record.resourceUrl)
+/** A chat with changes waiting, which opens the chat, where they are accepted. */
+const ChatChangesRow = ({ chat, onOpen }: { chat: ChatWithChanges; onOpen: () => void }) => {
+  const summary = [
+    chat.requests > 0 && (chat.requests === 1 ? '1 request to apply' : `${chat.requests} requests to apply`),
+    chat.codeChanges && 'code changes',
+    chat.holding && 'holding',
+    chat.awaitingDecision && 'waiting on your decision',
+  ].filter(part => part !== false).join(' · ')
   return (
-    <article className="border-b border-kumo-line px-5 py-3 transition-colors hover:bg-kumo-elevated/50">
-      <div className="flex flex-wrap items-start gap-x-3 gap-y-1.5">
-        <div className="min-w-[8rem] flex-1">
-          <button
-            type="button"
-            onClick={onToggle}
-            aria-expanded={expanded}
-            className="flex max-w-full cursor-pointer items-center gap-1.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-kumo-ring"
-          >
-            <h3 className="m-0 truncate text-[13px] font-medium leading-[18px] tracking-[-0.25px] text-kumo-default">
-              {record.description.title}
-            </h3>
-            <CaretRight
-              size={12}
-              className={`flex-shrink-0 text-kumo-inactive transition-transform duration-150 ${expanded ? 'rotate-90' : ''}`}
-            />
-          </button>
-          <p className="mt-0.5 truncate text-[11.5px] leading-4 tracking-[-0.1px] text-kumo-inactive">
-            {resourceUrl ? (
-              <a
-                href={resourceUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="hover:text-kumo-default hover:underline"
-              >
-                {record.resourceTitle}
-              </a>
-            ) : record.resourceTitle}
-            <span className="px-1">·</span>
-            {formatRelativeTime(record.createdAt)}
-          </p>
-        </div>
-        <div className="ml-auto flex flex-shrink-0 items-center gap-0.5">
-          {onAlwaysApprove && (
-            <AlwaysApproveButton onClick={onAlwaysApprove} disabled={processing} />
-          )}
-          <ResolveButton tone="deny" onClick={onReject} disabled={processing} />
-          <ResolveButton tone="approve" onClick={onApprove} disabled={processing} />
-        </div>
-      </div>
-
-      {record.description.description && (
-        <p className={`mt-1.5 max-w-2xl whitespace-pre-wrap text-[13px] leading-[18px] tracking-[-0.25px] text-kumo-subtle ${expanded ? '' : 'line-clamp-2'}`}>
-          {record.description.description}
-        </p>
-      )}
-    </article>
+    <button
+      type="button"
+      onClick={onOpen}
+      className="group flex w-full cursor-pointer items-center gap-3 border-b border-kumo-line/70 px-5 py-2.5 text-left transition-colors hover:bg-kumo-elevated/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-kumo-ring"
+    >
+      <span className="min-w-0 flex-1">
+        <span className="block truncate text-[13px] font-medium leading-[18px] tracking-[-0.25px] text-kumo-default">
+          {chat.title || 'Chat'}
+        </span>
+        <span className="mt-0.5 block truncate text-[12px] leading-4 tracking-[-0.2px] text-kumo-inactive">
+          {summary.charAt(0).toUpperCase() + summary.slice(1)}
+        </span>
+      </span>
+      <CaretRight size={12} className="flex-shrink-0 text-kumo-inactive" />
+    </button>
   )
 }
 
@@ -676,6 +726,7 @@ function HistoryRow({
   const resourceUrl = safeExternalUrl(record.resourceUrl)
   const resolvedBy = record.type === 'action' ? record.resolvedBy : undefined
   const autoApproved = record.type === 'action' && record.autoApproved === true
+  const accepted = record.type === 'action' && record.state === 'pending' ? record.accepted : undefined
   const at = actionChangeTime(record)
   const status = activityStatus(record)
 
@@ -716,12 +767,20 @@ function HistoryRow({
               {record.description.description}
             </p>
           )}
+          <ActionFields fields={entryFields(record)} className="mt-2 max-w-2xl" />
           <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[11.5px] text-kumo-inactive">
             <span>{formatFullDate(at)}</span>
             <span className="text-kumo-subtle">{record.resourceTitle}</span>
             {resolvedBy && (
               <ResolverBadge profileId={resolvedBy.id}>
-                {autoApproved ? `Auto-approved (${resolvedBy.name}'s rule)` : `By ${resolvedBy.name}`}
+                {autoApproved ? `Auto-approved for ${resolvedBy.name}` : `By ${resolvedBy.name}`}
+              </ResolverBadge>
+            )}
+            {accepted && (
+              <ResolverBadge profileId={accepted.by.id}>
+                {accepted.autoApproved
+                  ? `Accepted automatically for ${accepted.by.name}`
+                  : `Accepted by ${accepted.by.name}`}
               </ResolverBadge>
             )}
             {resourceUrl && (
@@ -736,8 +795,9 @@ function HistoryRow({
             )}
             {record.type === 'bindHook' && record.hookId !== undefined && (
               <HookToggle
+                hookTitle={record.description.title}
                 enabled={record.enabled}
-                disabled={togglingHook}
+                pending={togglingHook}
                 onToggle={enabled => onToggleHook(record.hookId!, enabled)}
               />
             )}

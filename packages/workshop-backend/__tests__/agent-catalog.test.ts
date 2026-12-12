@@ -1,12 +1,28 @@
 import { describe, expect, it } from "vitest";
+import { env } from "cloudflare:workers";
+import { runInDurableObject } from "cloudflare:test";
+import { createFauxCore, fauxAssistantMessage, fauxText, type Message } from "@earendil-works/pi-ai";
+import type {
+  AiChatAuthorInfo, AiChatMessage, AlwaysAvailableResource,
+} from "@gadgets/workshop-shared/api";
+import type { Gatekeeper } from "@gadgets/workshop-shared/gatekeeper";
 import {
   AGENT_CATALOG_MAX_DESCRIPTION_LENGTH, AGENT_CATALOG_MAX_ENTRIES, AGENT_CATALOG_MAX_ID_LENGTH,
   AGENT_CATALOG_MAX_TITLE_LENGTH, boundAgentCatalog,
 } from "@gadgets/workshop-shared/gatekeeper";
 import {
-  completeAgentCatalogSnapshot, formatAgentCatalogPrompt,
-  formatAlwaysAvailableResourcesPrompt, normalizeAgentCatalog,
+  findCatalogChanges, formatAgentCatalogPrompt, formatAlwaysAvailableResourcesPrompt,
+  formatCatalogChange, normalizeAgentCatalog, seenAlwaysAvailableResources,
 } from "../src/agent-catalog";
+import { runAgent } from "../src/agent";
+import type { OverseerDurableObject } from "../src/overseer.js";
+import type { GatekeeperRecord } from "../src/storage-schema/overseer-storage.js";
+
+declare module "cloudflare:workers" {
+  interface ProvidedEnv {
+    TEST_OVERSEER: DurableObjectNamespace<OverseerDurableObject>;
+  }
+}
 
 describe("normalizeAgentCatalog", () => {
   it("sorts entries, strips control characters, and truncates long fields to the max bounds", () => {
@@ -129,42 +145,97 @@ describe("boundAgentCatalog", () => {
   });
 });
 
-describe("completeAgentCatalogSnapshot", () => {
-  it("loads each catalog once and preserves null snapshots", async () => {
-    let calls: number[] = [];
-    let first = await completeAgentCatalogSnapshot(undefined, [2, 1], async gatekeeperId => {
-      calls.push(gatekeeperId);
-      return gatekeeperId === 1 ? {entries: []} : null;
-    });
-    let second = await completeAgentCatalogSnapshot(first.snapshots, [2, 1], async gatekeeperId => {
-      calls.push(gatekeeperId);
-      return {entries: []};
-    });
+let skill = (title: string) => ({id: title, title, description: `The ${title} skill.`});
+let skills = (...titles: string[]): AlwaysAvailableResource =>
+  ({name: "CONTEXT", title: "Skills", catalog: {entries: titles.map(skill)}});
+let unloaded: AlwaysAvailableResource = {name: "CONTEXT", title: "Skills", catalog: null};
+let seen = (resource: AlwaysAvailableResource) => new Map([[resource.name, resource]]);
+let note = (sequence: number, resource: AlwaysAvailableResource): AiChatMessage => ({
+  chatId: 1, sequence, timestamp: new Date(0), author: {type: "agent", id: "m", name: "M"},
+  type: "catalogChange", resources: [resource],
+});
 
-    expect(first).toEqual({
-      snapshots: [
-        {gatekeeperId: 1, catalog: {entries: []}},
-        {gatekeeperId: 2, catalog: null},
-      ],
-      changed: true,
-    });
-    expect(second).toEqual({snapshots: first.snapshots, changed: false});
-    expect(calls.toSorted()).toEqual([1, 2]);
+describe("catalog changes", () => {
+  it("reports a changed catalog and a resource the agent hasn't seen, not an unchanged one", () => {
+    let tasks: AlwaysAvailableResource = {name: "TASKS", title: "Tasks", catalog: null};
+    expect(findCatalogChanges(seen(skills("Tax")), [skills("Tax", "Travel"), tasks]))
+      .toEqual([skills("Tax", "Travel"), tasks]);
+    expect(findCatalogChanges(seen(skills("Tax")), [skills("Tax")])).toEqual([]);
   });
 
-  it("prunes snapshots for removed gatekeepers", async () => {
-    let result = await completeAgentCatalogSnapshot([
-      {gatekeeperId: 1, catalog: {entries: []}},
-      {gatekeeperId: 2, catalog: null},
-    ], [1], async () => {
-      throw new Error("existing catalogs must not be reloaded");
-    });
+  it("does not take a catalog that failed to load for a change", () => {
+    expect(findCatalogChanges(seen(skills("Tax")), [unloaded])).toEqual([]);
+  });
 
-    expect(result).toEqual({
-      snapshots: [{gatekeeperId: 1, catalog: {entries: []}}],
-      changed: true,
+  it("compares a catalog the agent saw missing as an empty one", () => {
+    expect(findCatalogChanges(seen(unloaded), [skills()])).toEqual([]);
+    expect(findCatalogChanges(seen(unloaded), [skills("Tax")])).toEqual([skills("Tax")]);
+  });
+
+  it("tells the agent the entries added and those no longer listed, not those kept", () => {
+    let text = formatCatalogChange(skills("Travel", "Visa"), skills("Tax", "Travel"));
+
+    expect(text).toContain(`Added: [${JSON.stringify(skill("Visa"))}]`);
+    expect(text).toContain(`No longer listed: [${JSON.stringify(skill("Tax"))}]`);
+    expect(text).not.toContain(JSON.stringify(skill("Travel")));
+  });
+
+  it("applies only the changes recorded before a sequence", () => {
+    let messages = [note(3, skills("Tax", "Travel")), note(7, skills("Travel"))];
+
+    expect(seenAlwaysAvailableResources([skills("Tax")], messages, 7).get("CONTEXT"))
+      .toEqual(skills("Tax", "Travel"));
+  });
+
+  it("tells the agent what changed since the change it was last told about", async () => {
+    let stub = env.TEST_OVERSEER.getByName(crypto.randomUUID());
+    await runInDurableObject(stub, async (instance: OverseerDurableObject) => {
+      // (Bracket access reaches the private field with its real type.)
+      let impl = instance["impl"];
+      let user: AiChatAuthorInfo = { type: "user", id: "owner@example.com", name: "Owner" };
+      let current = skills("Tax");
+      let facet = {
+        describe: async () => ({
+          title: current.title, url: "https://example.com", snippet: "",
+          suggestedBindingName: current.name, tsType: "Skills",
+        }),
+        getAgentCatalog: async () => ({ entries: current.catalog?.entries ?? [] }),
+      } satisfies Required<Pick<Gatekeeper<unknown>, "describe" | "getAgentCatalog">>;
+      // A gatekeeper class cannot be minted in a test: the record holds one the workspace never
+      // instantiates, and the facet supplies only the RPC methods a turn calls.
+      impl.getGatekeeperFacet =
+          (async () => facet) as unknown as OverseerDurableObject["impl"]["getGatekeeperFacet"];
+      impl.storage.gatekeepers.put({
+        id: 1, resourceTitle: current.title, class: {} as unknown as GatekeeperRecord["class"],
+        creationSpec: { type: "ambient", vendorId: "skills", accountId: 1 },
+      });
+      impl.storage.chatMeta.put(
+          { id: 1, title: "Chat", started: new Date(0), lastActive: new Date(0) });
+
+      // Each turn's catalog differs from the one before; returns what the turn's request held.
+      let turn = async (catalog: AlwaysAvailableResource): Promise<string[]> => {
+        current = catalog;
+        impl.addChatMessages(1, user, [{ type: "message", message: "Go on." }]);
+        let faux = createFauxCore({ models: [{ id: "faux-model" }] });
+        faux.setResponses([fauxAssistantMessage(fauxText("Done."))]);
+        let requests: Message[][] = [];
+        await runAgent(impl, {
+          model: faux.getModel(),
+          stream: (model, context, options) => {
+            requests.push(structuredClone(context.messages));
+            return faux.stream(model, context, options);
+          },
+        }, 1, { type: "agent", id: "faux-model", name: "Faux" }, new AbortController().signal,
+            user, { provider: "cloudflare", model: "faux-model", apiToken: "" });
+        return requests[0].flatMap(message => message.role === "toolResult"
+            ? [message.content.map(part => part.type === "text" ? part.text : "").join("")] : []);
+      };
+
+      expect(await turn(skills("Tax"))).toEqual([]);
+      let first = formatCatalogChange(skills("Tax", "Travel"), skills("Tax"));
+      expect(await turn(skills("Tax", "Travel"))).toEqual([first]);
+      expect(await turn(skills("Travel", "Visa"))).toEqual(
+          [first, formatCatalogChange(skills("Travel", "Visa"), skills("Tax", "Travel"))]);
     });
   });
 });
-
-

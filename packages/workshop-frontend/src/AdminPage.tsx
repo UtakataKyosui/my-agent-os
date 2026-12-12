@@ -1,14 +1,30 @@
 import { useState, useEffect, useRef, type ChangeEvent } from 'react'
 import { RpcStub } from 'capnweb'
-import { Switch, Textarea, Input, Button, Tabs, useKumoToastManager } from '@cloudflare/kumo'
-import { Hexagon, ShieldWarning, UserPlus } from '@phosphor-icons/react'
+import { useNavigate, useSearch } from '@tanstack/react-router'
+import { Switch, Textarea, Input, Button, Tabs, Loader, useKumoToastManager } from '@cloudflare/kumo'
+import { Eye, Hexagon, MagnifyingGlass, ShieldWarning, UserPlus } from '@phosphor-icons/react'
 import { useAuthenticatedApi } from './AuthContext'
-import { AdminApi, AdminFormat, AdminResourceVendor, AmbientGatekeeperMode, MAX_INSTANCE_INSTRUCTIONS_LENGTH, MAX_ANNOUNCEMENT_LENGTH, MAX_SITE_NAME_LENGTH, DEFAULT_SITE_NAME, BannerColor, BANNER_COLORS, DEFAULT_BANNER_COLOR } from '@gadgets/workshop-shared/api'
+import { ADMIN_CONNECTION_ID, AdminApi, AdminFormat, AdminResourceVendor, AdminSettingsView, AmbientGatekeeperMode, DeploymentUpdateStatus, MAX_INSTANCE_INSTRUCTIONS_LENGTH, MAX_ANNOUNCEMENT_LENGTH, MAX_SITE_NAME_LENGTH, DEFAULT_SITE_NAME, BannerColor, BANNER_COLORS, DEFAULT_BANNER_COLOR } from '@gadgets/workshop-shared/api'
+import { useRefreshServerConfig } from './ServerConfigContext'
+import { useUiFeatureFlag } from './FeatureFlagsContext'
 import { applyAccentColor, DEFAULT_ACCENT_COLOR } from './theme'
 import { cacheBustSiteLogoUrl, prepareSiteLogo } from './siteLogoUtils'
 import SiteLogo from './components/SiteLogo'
 import { useDocumentTitle } from './useDocumentTitle'
 import AdminFormatsPanel from './components/format/AdminFormatsPanel'
+import { AdminModelsPanel } from './features/ai-models/AdminModelsPanel'
+import { AdminUpdatesPanel } from './features/deployment-updates/AdminUpdatesPanel'
+import { AdminAuditPanel } from './features/admin-audit/AdminAuditPanel'
+import { auditFilterOf } from './features/admin-audit/auditFilter'
+import { auditSettingsOf, type AuditSettings } from './features/admin-audit/auditSettings'
+import { AdminReportsPanel } from './features/admin-reports/AdminReportsPanel'
+import { reportSearchOf } from './features/admin-reports/reportFilter'
+import { reportRetentionOf, type ReportRetention } from './features/admin-reports/reportSettings'
+import { latestReads } from './features/deployment-updates/latestReads'
+import { probeRouterTag } from './features/deployment-updates/probeRouterTag'
+import { RestrictedWebFetchCard } from './features/web-fetch/RestrictedWebFetchCard'
+import { isAdminTab, resolveAdminTab } from './adminTab'
+import { logRpcFailure } from './rpcErrors'
 
 // Preset accent colors offered in the Theme section ('' = default brand).
 const ACCENT_PRESETS: { label: string; value: string }[] = [
@@ -31,8 +47,9 @@ const BANNER_SWATCH: Record<BannerColor, string> = {
 }
 
 export default function AdminPage() {
-  const { authenticatedApi, isAdmin } = useAuthenticatedApi()
+  const { authenticatedApi, isAdmin, currentUser, isCurrentUserConfirmed } = useAuthenticatedApi()
   const toasts = useKumoToastManager()
+  const refreshServerConfig = useRefreshServerConfig()
   useDocumentTitle('Admin')
 
   // The admin capability (minted once via getAdminApi; null until loaded / for non-admins). Wrapped
@@ -45,6 +62,10 @@ export default function AdminPage() {
   const [savedInstructions, setSavedInstructions] = useState('')
   const [instructionsDraft, setInstructionsDraft] = useState('')
   const [savingInstructions, setSavingInstructions] = useState(false)
+
+  // What a workspace that has observed restricted data may still fetch.
+  const [restrictedWebFetchHosts, setRestrictedWebFetchHosts] = useState<string[]>([])
+  const [restrictedWebFetchApprovals, setRestrictedWebFetchApprovals] = useState(false)
 
   // Top-bar notice: last-saved value + current editor draft.
   const [savedAnnouncement, setSavedAnnouncement] = useState('')
@@ -76,26 +97,81 @@ export default function AdminPage() {
   const [signupsEnabled, setSignupsEnabled] = useState(true)
   const [savingSignups, setSavingSignups] = useState(false)
 
+  // Whether users may search the user directory to find collaborators.
+  const [userSearchEnabled, setUserSearchEnabled] = useState(false)
+  const [savingUserSearch, setSavingUserSearch] = useState(false)
+
+  // Whether gadgets may be shared to view only, as static snapshots.
+  const [snapshotSharingEnabled, setSnapshotSharingEnabled] = useState(true)
+  const [savingSnapshotSharing, setSavingSnapshotSharing] = useState(false)
+
   // Gatekeeper resource config, and the set of resource keys ("vendorId\u0000urlPattern") busy toggling.
   const [resourceVendors, setResourceVendors] = useState<AdminResourceVendor[]>([])
   const [resourceBusy, setResourceBusy] = useState<Set<string>>(new Set())
 
-  const [activeTab, setActiveTab] = useState('general')
+  // The update status of a deployment the deploy flow installed, null for any other deployment.
+  // Loaded beside the settings but never holding them up, so it may still be pending.
+  const [updateStatus, setUpdateStatus] = useState<DeploymentUpdateStatus | null | 'pending'>('pending')
+  // Only the latest re-read applies, and a setting whose re-read a later one replaced is shown as
+  // saved only once that later one has applied.
+  const [reloadUpdateStatus] = useState(() => latestReads<DeploymentUpdateStatus | null>(setUpdateStatus))
+
+  // The admin access level and audit retention, null while the backend is older than the admin
+  // audit log and has no Audit tab.
+  const [auditSettings, setAuditSettings] = useState<AuditSettings | null>(null)
+  // Only the latest re-read applies (see latestReads).
+  const [reloadAuditSettings] = useState(() =>
+    latestReads<AdminSettingsView>((view) => setAuditSettings(auditSettingsOf(view))))
+
+  // How long feedback reports are kept, null while the backend has no feedback report store or takes no
+  // reports, and so no Reports tab.
+  const [reportRetention, setReportRetention] = useState<ReportRetention | null>(null)
+  const [reloadReportRetention] = useState(() =>
+    latestReads<AdminSettingsView>((view) => setReportRetention(reportRetentionOf(view))))
+  // The Reports tab's retention, null too while the user's `feedback-reports` flag is off.
+  const reportsTab = useUiFeatureFlag('feedback-reports').enabled ? reportRetention : null
+
+  // The tab lives in the URL so the notice can link to one, and so do the Audit tab's filters and
+  // the Reports tab's, with the report that is open; changing any of them stays on the same route,
+  // which keeps this component and its drafts.
+  const navigate = useNavigate()
+  const search = useSearch({ from: '/admin' })
+  const auditFilter = auditFilterOf(search)
+  const { report: openReportId, ...reportFilter } = reportSearchOf(search)
+  const activeTab = resolveAdminTab(search.tab, {
+    updatesAvailable: updateStatus === 'pending' ? 'pending' : updateStatus !== null,
+    auditAvailable: auditSettings !== null,
+    reportsAvailable: reportsTab !== null,
+  })
+  const handleTabChange = (tab: string) => {
+    if (isAdminTab(tab)) void navigate({ to: '/admin', search: { tab }, replace: true })
+  }
 
   // Promoted output formats, in menu order (see AdminFormatsPanel).
   const [formats, setFormats] = useState<AdminFormat[]>([])
+
+  // The models the deployment provides through AI Gateway; absent outside AI Gateway mode (see
+  // AdminModelsPanel).
+  const [gatewayModels, setGatewayModels] = useState<AdminSettingsView['gatewayModels']>(undefined)
+  // Re-reads can overlap, since leaving the Models tab drops the panel's in-flight state, and an
+  // earlier one answering last must not replace what a later one showed.
+  const gatewayModelsRead = useRef(0)
 
   const resourceKey = (vendorId: string, urlPattern: string) => `${vendorId}\u0000${urlPattern}`
 
   // Populate all editor state from a freshly-fetched settings view.
   const applySettings = (view: Awaited<ReturnType<RpcStub<AdminApi>['getSettings']>>) => {
     setSignupsEnabled(view.signupsEnabled)
+    setUserSearchEnabled(view.userSearchEnabled)
+    setSnapshotSharingEnabled(view.snapshotSharingEnabled)
     setSavedSiteName(view.siteName)
     setSiteNameDraft(view.siteName)
     setSiteLogoUrl(view.siteLogo?.url ?? null)
     setResourceVendors(view.resourceVendors)
     setSavedInstructions(view.instanceInstructions)
     setInstructionsDraft(view.instanceInstructions)
+    setRestrictedWebFetchHosts(view.restrictedWebFetchHosts)
+    setRestrictedWebFetchApprovals(view.restrictedWebFetchApprovals)
     setSavedAnnouncement(view.announcement)
     setAnnouncementDraft(view.announcement)
     setSavedBanner(view.banner)
@@ -104,6 +180,9 @@ export default function AdminPage() {
     setSavedAccent(view.accentColor)
     setAccentDraft(view.accentColor)
     setFormats(view.formats)
+    setGatewayModels(view.gatewayModels)
+    setAuditSettings(auditSettingsOf(view))
+    setReportRetention(reportRetentionOf(view))
   }
 
   // Mint the admin capability once (the access check happens server-side) and load settings.
@@ -127,6 +206,16 @@ export default function AdminPage() {
         }
         stub = api
         setAdmin({ api })
+        // A backend older than the update check rejects this as an unknown method mid-rollout; any
+        // failure means no Updates tab rather than a page that fails to load.
+        probeRouterTag().then(() => api.getUpdateStatus()).then(
+          (status) => { if (!cancelled) setUpdateStatus(status) },
+          (err) => {
+            if (cancelled) return
+            logRpcFailure('Failed to read the deployment update status:', err)
+            setUpdateStatus(null)
+          },
+        )
         applySettings(await api.getSettings())
       } catch (err) {
         if (!cancelled) {
@@ -150,7 +239,7 @@ export default function AdminPage() {
     return () => { applyAccentColor(savedAccent) }
   }, [accentDraft, savedAccent])
 
-  // Re-fetch just the gatekeeper/resource state (used to revert an optimistic toggle on error).
+  // Re-fetch policy: one toggle can affect other resource rows or remove a legacy restriction.
   // Leaves the General-tab drafts untouched.
   const reloadResources = async () => {
     if (!admin) return
@@ -167,11 +256,17 @@ export default function AdminPage() {
       prev.map((v) =>
         v.vendorId !== vendorId || v.autoProvisions
           ? v
-          : { ...v, resources: v.resources.map((r) => (r.urlPattern === urlPattern ? { ...r, enabled } : r)) }
+          : { ...v, resources: v.resources.map((r) => ((r.resourceTypeId ?? r.urlPattern) === urlPattern ? { ...r, enabled } : r)) }
       )
     )
     try {
       await admin.api.setResourceEnabled(vendorId, urlPattern, enabled)
+      await reloadResources().catch(() => {
+        toasts.add({
+          title: 'Change saved, but resource settings could not be refreshed. Reload this page.',
+          variant: 'error',
+        })
+      })
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Update failed'
       toasts.add({ title: message, variant: 'error' })
@@ -194,6 +289,8 @@ export default function AdminPage() {
     )
     try {
       await admin.api.setGatekeeperMode(vendorId, enabled ? 'enabled' : 'disabled')
+      // The admin connection's switch is also in the server config this page's other views read.
+      if (vendorId === ADMIN_CONNECTION_ID) refreshServerConfig()
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Update failed'
       toasts.add({ title: message, variant: 'error' })
@@ -291,6 +388,36 @@ export default function AdminPage() {
       toasts.add({ title: message, variant: 'error' })
     } finally {
       setSavingSignups(false)
+    }
+  }
+
+  const handleUserSearchToggle = async (enabled: boolean) => {
+    if (!admin) return
+    setSavingUserSearch(true)
+    setUserSearchEnabled(enabled) // optimistic
+    try {
+      await admin.api.setUserSearchEnabled(enabled)
+    } catch (err) {
+      setUserSearchEnabled(!enabled) // revert
+      const message = err instanceof Error ? err.message : 'Update failed'
+      toasts.add({ title: message, variant: 'error' })
+    } finally {
+      setSavingUserSearch(false)
+    }
+  }
+
+  const handleSnapshotSharingToggle = async (enabled: boolean) => {
+    if (!admin) return
+    setSavingSnapshotSharing(true)
+    setSnapshotSharingEnabled(enabled) // optimistic
+    try {
+      await admin.api.setSnapshotSharingEnabled(enabled)
+    } catch (err) {
+      setSnapshotSharingEnabled(!enabled) // revert
+      const message = err instanceof Error ? err.message : 'Update failed'
+      toasts.add({ title: message, variant: 'error' })
+    } finally {
+      setSavingSnapshotSharing(false)
     }
   }
 
@@ -398,14 +525,63 @@ export default function AdminPage() {
       <Tabs
         variant="underline"
         value={activeTab}
-        onValueChange={setActiveTab}
+        onValueChange={handleTabChange}
         tabs={[
           { value: 'general', label: 'General' },
           { value: 'gatekeepers', label: 'Gatekeepers' },
           { value: 'formats', label: 'Formats' },
+          { value: 'models', label: 'Models' },
           { value: 'access', label: 'Access' },
+          ...(auditSettings !== null ? [{ value: 'audit', label: 'Audit' }] : []),
+          ...(reportsTab !== null ? [{ value: 'reports', label: 'Reports' }] : []),
+          // Also listed while a requested Updates tab waits for the status, so it shows as selected.
+          ...(activeTab === 'updates' || (updateStatus !== null && updateStatus !== 'pending')
+            ? [{ value: 'updates', label: 'Updates' }]
+            : []),
         ]}
       />
+
+      {/* Deploy-flow updates */}
+      {activeTab === 'updates' && (
+        updateStatus === 'pending' || updateStatus === null
+          ? (
+            <div className="flex justify-center py-16">
+              <Loader size="lg" />
+            </div>
+          )
+          : (
+            <AdminUpdatesPanel
+              admin={admin.api}
+              status={updateStatus}
+              onChanged={() => reloadUpdateStatus(() => admin.api.getUpdateStatus())}
+            />
+          )
+      )}
+
+      {/* Admin audit log, inspection access and retention */}
+      {activeTab === 'audit' && auditSettings !== null && (
+        <AdminAuditPanel
+          admin={admin.api}
+          userId={isCurrentUserConfirmed ? currentUser?.id : undefined}
+          settings={auditSettings}
+          onSettingsChanged={() => reloadAuditSettings(() => admin.api.getSettings())}
+          filter={auditFilter}
+          onFilterChange={(filter) => void navigate({ to: '/admin', search: { tab: 'audit', ...filter }, replace: true })}
+        />
+      )}
+
+      {/* Feedback reports and their retention */}
+      {activeTab === 'reports' && reportsTab !== null && (
+        <AdminReportsPanel
+          admin={admin.api}
+          retention={reportsTab}
+          onSettingsChanged={() => reloadReportRetention(() => admin.api.getSettings())}
+          filter={reportFilter}
+          // Keeps the open report out of the URL: a change of filter is made from the list.
+          onFilterChange={(filter) => void navigate({ to: '/admin', search: { tab: 'reports', ...filter }, replace: true })}
+          reportId={openReportId}
+        />
+      )}
 
       {/* Standard output formats */}
       {activeTab === 'formats' && admin && (
@@ -416,26 +592,87 @@ export default function AdminPage() {
         />
       )}
 
-      {/* Sign-ups */}
+      {/* AI Gateway models */}
+      {activeTab === 'models' && (
+        <AdminModelsPanel
+          admin={admin.api}
+          gatewayModels={gatewayModels}
+          onChanged={async () => {
+            const read = ++gatewayModelsRead.current
+            const view = await admin.api.getSettings()
+            if (read === gatewayModelsRead.current) setGatewayModels(view.gatewayModels)
+          }}
+        />
+      )}
+
+      {/* Sign-ups and user search */}
       {activeTab === 'access' && (
-        <div className="bg-kumo-elevated border border-kumo-line rounded-xl p-6">
-          <div className="flex items-center gap-4">
-            <div className="w-9 h-9 rounded-lg flex-shrink-0 flex items-center justify-center bg-kumo-tint">
-              <UserPlus size={18} className="text-kumo-subtle" />
+        <>
+          <div className="bg-kumo-elevated border border-kumo-line rounded-xl p-6">
+            <div className="flex items-center gap-4">
+              <div className="w-9 h-9 rounded-lg flex-shrink-0 flex items-center justify-center bg-kumo-tint">
+                <UserPlus size={18} className="text-kumo-subtle" />
+              </div>
+              <div className="flex-1 min-w-0">
+                <h2 className="text-lg font-semibold text-kumo-strong">Allow new sign-ups</h2>
+                <p className="text-sm text-kumo-subtle mt-0.5">
+                  When off, existing users can still log in but no new accounts can be created.
+                </p>
+              </div>
+              <Switch
+                aria-label="Allow new sign-ups"
+                checked={signupsEnabled}
+                disabled={savingSignups}
+                onCheckedChange={handleSignupsToggle}
+              />
             </div>
-            <div className="flex-1 min-w-0">
-              <h2 className="text-lg font-semibold text-kumo-strong">Allow new sign-ups</h2>
-              <p className="text-sm text-kumo-subtle mt-0.5">
-                When off, existing users can still log in but no new accounts can be created.
-              </p>
-            </div>
-            <Switch
-              checked={signupsEnabled}
-              disabled={savingSignups}
-              onCheckedChange={handleSignupsToggle}
-            />
           </div>
-        </div>
+
+          <div className="bg-kumo-elevated border border-kumo-line rounded-xl p-6">
+            <div className="flex items-center gap-4">
+              <div className="w-9 h-9 rounded-lg flex-shrink-0 flex items-center justify-center bg-kumo-tint">
+                <MagnifyingGlass size={18} className="text-kumo-subtle" />
+              </div>
+              <div className="flex-1 min-w-0">
+                <h2 className="text-lg font-semibold text-kumo-strong">Allow user search</h2>
+                <p className="text-sm text-kumo-subtle mt-0.5">
+                  Let users find other accounts by name or email when sharing a workspace. When off,
+                  people can only be invited by their exact username or email. Applies on each
+                  user&rsquo;s next connection.
+                </p>
+              </div>
+              <Switch
+                aria-label="Allow user search"
+                checked={userSearchEnabled}
+                disabled={savingUserSearch}
+                onCheckedChange={handleUserSearchToggle}
+              />
+            </div>
+          </div>
+
+          <div className="bg-kumo-elevated border border-kumo-line rounded-xl p-6">
+            <div className="flex items-center gap-4">
+              <div className="w-9 h-9 rounded-lg flex-shrink-0 flex items-center justify-center bg-kumo-tint">
+                <Eye size={18} className="text-kumo-subtle" />
+              </div>
+              <div className="flex-1 min-w-0">
+                <h2 className="text-lg font-semibold text-kumo-strong">Allow view-only gadget sharing</h2>
+                <p className="text-sm text-kumo-subtle mt-0.5">
+                  Let people share a read-only snapshot of a gadget, which shows the gadget&rsquo;s
+                  saved data to recipients without checking their access to its connections. When
+                  off, gadgets can only be shared for full use, and existing view-only shares stop
+                  opening until this is turned back on.
+                </p>
+              </div>
+              <Switch
+                aria-label="Allow view-only gadget sharing"
+                checked={snapshotSharingEnabled}
+                disabled={savingSnapshotSharing}
+                onCheckedChange={handleSnapshotSharingToggle}
+              />
+            </div>
+          </div>
+        </>
       )}
 
       {/* Site name */}
@@ -790,6 +1027,16 @@ export default function AdminPage() {
       </div>
       )}
 
+      {activeTab === 'general' && (
+        <RestrictedWebFetchCard
+          admin={admin.api}
+          hosts={restrictedWebFetchHosts}
+          onSaved={setRestrictedWebFetchHosts}
+          approvals={restrictedWebFetchApprovals}
+          onApprovalsSaved={setRestrictedWebFetchApprovals}
+        />
+      )}
+
       {/* Gatekeeper resources */}
       {activeTab === 'gatekeepers' && (
         <div className="bg-kumo-elevated border border-kumo-line rounded-xl p-6">
@@ -906,18 +1153,18 @@ export default function AdminPage() {
                 {vendor.enabled ? (
                   <div className="space-y-1">
                     {vendor.resources.map((resource) => {
-                      const key = resourceKey(vendor.vendorId, resource.urlPattern)
+                      const key = resourceKey(vendor.vendorId, (resource.resourceTypeId ?? resource.urlPattern))
                       return (
                         <div
-                          key={resource.urlPattern}
+                          key={(resource.resourceTypeId ?? resource.urlPattern)}
                           role="button"
                           tabIndex={0}
-                          onClick={() => !resourceBusy.has(key) && handleResourceToggle(vendor.vendorId, resource.urlPattern, !resource.enabled)}
+                          onClick={() => !resourceBusy.has(key) && handleResourceToggle(vendor.vendorId, (resource.resourceTypeId ?? resource.urlPattern), !resource.enabled)}
                           onKeyDown={(e) => {
                             if (e.currentTarget !== e.target) return
                             if (e.key === 'Enter' || e.key === ' ') {
                               e.preventDefault()
-                              if (!resourceBusy.has(key)) handleResourceToggle(vendor.vendorId, resource.urlPattern, !resource.enabled)
+                              if (!resourceBusy.has(key)) handleResourceToggle(vendor.vendorId, (resource.resourceTypeId ?? resource.urlPattern), !resource.enabled)
                             }
                           }}
                           className="flex cursor-pointer items-center gap-4 px-3 py-2.5 rounded-lg hover:bg-kumo-tint transition-colors"
@@ -933,7 +1180,7 @@ export default function AdminPage() {
                               checked={resource.enabled}
                               disabled={resourceBusy.has(key)}
                               onCheckedChange={(enabled) =>
-                                handleResourceToggle(vendor.vendorId, resource.urlPattern, enabled)
+                                handleResourceToggle(vendor.vendorId, (resource.resourceTypeId ?? resource.urlPattern), enabled)
                               }
                             />
                           </span>
@@ -941,7 +1188,7 @@ export default function AdminPage() {
                       )
                     })}
                   </div>
-                ) : (
+                ) : vendor.resources.length > 0 && (
                   <p className="text-xs text-kumo-subtle px-3 py-1">
                     {vendor.resources.length} resource{vendor.resources.length === 1 ? '' : 's'} hidden while disabled.
                   </p>

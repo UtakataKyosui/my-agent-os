@@ -5,11 +5,17 @@ import {
   ApprovalQueue, VendorDescription, GatekeeperConnectCallback, GatekeeperConnectOptions,
   AccountDescription, SupportedResource, ResourceConfiguratorFrame, ActionKind, Cursor,
   GatekeeperUserVerifier, ObservationDescription,
-  stripTrailingSlashes,
+  stripTrailingSlashes, workerVersionTag, type ConnectHandoff,
+  requestedResourceUrlPatterns, resourceTypeUrlPattern, getGrantedResourceTypeIds,
 } from "@gadgets/workshop-shared/gatekeeper";
+import { KvTtlCache } from "@gadgets/gatekeeper-kit/cache";
+import { connectHandoffPageHtml, htmlResponse } from "@gadgets/gatekeeper-kit/connect-pages";
+import { commitStagedCredentials, stageCredentials } from "@gadgets/gatekeeper-kit/credential-stage";
+import { observerAccessVerifier } from "@gadgets/gatekeeper-kit/observers";
+import { formatSubresourceId, parseSubresourceId } from "@gadgets/gatekeeper-kit/subresource-ids";
 import {
-  SlackApi, SlackApiError, SlackAccessToken, SlackConversationTypeFilter, exchangeAuthCode,
-  refreshAccessToken, revokeToken,
+  SlackApi, SlackApiError, SlackAccessToken, SlackConversationTypeFilter, SlackOAuthGrant,
+  exchangeAuthCode, refreshAccessToken, revokeToken, isWorkspaceId, type SlackInstallation,
 } from "./slack-api";
 import {
   SlackConversation, SlackConversationEntry, SlackConversationInfo, SlackMessage,
@@ -31,6 +37,12 @@ type StoredNonce = {
   value: string;
   expiresAt: number;
   stage: "initiation" | "oauth";
+  /**
+   * Set when this flow reconnects an existing account, so its grant is staged rather than made
+   * live. The mode travels with the flow instead of living on the account: committing one
+   * reconnect while another is in flight must not change how that other flow lands.
+   */
+  reconnect?: true;
 };
 
 const NONCE_BYTES = 32;
@@ -104,15 +116,17 @@ const IDENTITY_SCOPES = ["users:read"];
 
 // `https://*` denotes account-wide access; the configurator resolves the concrete workspace URL.
 const WORKSPACE_RESOURCE: SupportedResource = {
+  id: "workspace",
   urlPattern: "https://*",
   title: "Slack Workspace",
   description:
       "Read channels, direct messages, members, and search across the whole connected workspace. " +
-      "The workspace is auto-detected from the connected account — no URL or ID need be supplied.",
+      "Choose a workspace the connected user and Slack app can access.",
   grantable: true,
 };
 
 const CONVERSATION_RESOURCE: SupportedResource = {
+  id: "conversation",
   urlPattern: "https://app.slack.com/client/:teamId/:conversationId",
   title: "Slack Conversation",
   description: "Read a single channel, direct message, or group DM.",
@@ -120,6 +134,7 @@ const CONVERSATION_RESOURCE: SupportedResource = {
 };
 
 const THREAD_RESOURCE: SupportedResource = {
+  id: "thread",
   urlPattern: "https://*.slack.com/archives/:conversationId/:messageId",
   title: "Slack Thread",
   description: "Read a single message thread and its replies.",
@@ -133,18 +148,26 @@ const CONVERSATION_READ_SCOPES = [
   "mpim:read", "mpim:history",
 ];
 
-const RESOURCE_SCOPES: { resource: SupportedResource; scopes: string[] }[] = [
+const RESOURCE_SCOPES: {
+  resource: SupportedResource;
+  scopes: string[];
+  /** Prior consent to these scopes can be upgraded through a new OAuth consent, never a read. */
+  legacyScopes?: string[];
+}[] = [
   {
     resource: WORKSPACE_RESOURCE,
     scopes: ["team:read", ...CONVERSATION_READ_SCOPES, "search:read"],
   },
   {
     resource: CONVERSATION_RESOURCE,
-    scopes: [...CONVERSATION_READ_SCOPES, "search:read"],
+    scopes: ["team:read", ...CONVERSATION_READ_SCOPES, "search:read"],
+    legacyScopes: [...CONVERSATION_READ_SCOPES, "search:read"],
   },
   {
     resource: THREAD_RESOURCE,
-    scopes: ["channels:history", "groups:history", "im:history", "mpim:history"],
+    // Workspace resolution and channel membership verification also need metadata read scopes.
+    scopes: ["team:read", ...CONVERSATION_READ_SCOPES],
+    legacyScopes: CONVERSATION_READ_SCOPES.filter(scope => scope.endsWith(":history")),
   },
 ];
 
@@ -171,25 +194,18 @@ function resourceUrlPatternsToScopes(resourceUrlPatterns?: string[]): string[] {
   return [...scopes];
 }
 
-function grantedResourcesFromScopes(grantedScopes: string[]): string[] {
+function grantedResourcesFromScopes(grantedScopes: string[], forReconnect = false): string[] {
   let granted = new Set(grantedScopes);
-  // Expose a resource only when every required Slack scope was granted.
+  // Reads need all current scopes. Reconnect may retain a legacy resource only to request consent.
   return RESOURCE_SCOPES
-      .filter(entry => entry.scopes.every(scope => granted.has(scope)))
+      .filter(entry => (forReconnect ? entry.legacyScopes ?? entry.scopes : entry.scopes)
+          .every(scope => granted.has(scope)))
       .map(entry => entry.resource.urlPattern);
 }
 
 const SLACK_LOGO_URL = `data:image/svg+xml,${encodeURIComponent(SLACK_LOGO_SVG)}`;
 
 // ── HTML shown in the OAuth popup ───────────────────────────────────
-
-const SELF_CLOSING_HTML = `<!DOCTYPE html>
-<html lang="en">
-  <body>
-    <script type="text/javascript">window.close();</script>
-    <p>Authorization complete. You may close this tab and return to Cloudflare OS.
-  </body>
-</html>`;
 
 const INVALID_LINK_HTML = `<!DOCTYPE html>
 <html lang="en">
@@ -263,12 +279,12 @@ export default {
       if (!code) return new Response("Error: no 'code' provided");
 
       let stub = ctx.exports.UserAccount.get(ctx.exports.UserAccount.idFromString(doId));
-      if (!await stub.acceptAuthCode(code, oauthNonce)) {
+      let handoff = await stub.acceptAuthCode(code, oauthNonce);
+      if (!handoff) {
         return new Response(INVALID_LINK_HTML,
             { headers: { "Content-Type": "text/html; charset=utf-8" } });
       }
-      return new Response(SELF_CLOSING_HTML,
-          { headers: { "Content-Type": "text/html; charset=utf-8" } });
+      return htmlResponse(connectHandoffPageHtml(handoff));
     } else {
       return new Response("Not Found", { status: 404 });
     }
@@ -293,11 +309,16 @@ export class GatekeeperVendor extends WorkerEntrypoint<Env> implements Gatekeepe
     };
   }
 
+  async versionTag(): Promise<string | undefined> {
+    return workerVersionTag(this.env);
+  }
+
   async connectAccount(callback: Fetcher<GatekeeperConnectCallback>,
                        options?: GatekeeperConnectOptions): Promise<{ url: string }> {
     let userObjectId = this.ctx.exports.UserAccount.newUniqueId();
     let initiationNonce = generateNonce();
-    let requestedScopes = resourceUrlPatternsToScopes(options?.resourceUrlPatterns);
+    let requestedScopes = resourceUrlPatternsToScopes(
+        requestedResourceUrlPatterns(options, SUPPORTED_RESOURCES));
     await this.ctx.exports.UserAccount.get(userObjectId)
         .setCallback(callback, initiationNonce, requestedScopes);
     return { url: `${getBaseUrl(this.env)}/${userObjectId.toString()}/${initiationNonce}` };
@@ -312,11 +333,97 @@ export class GatekeeperVendor extends WorkerEntrypoint<Env> implements Gatekeepe
   }
 }
 
+// ── Observer subresources ───────────────────────────────────────────
+//
+// Every read reports what it disclosed as subresources (see slackSubresourceId), which the
+// Workshop checks collaborators against through verifyObserverAccess(). Slack's access control
+// stops at the conversation, so a thread, message, member or search match reports its
+// conversation. A conversation's check includes its workspace's, so no read relies on the
+// workspace check addObserver() keeps for reads made before they reported subresources.
+
+/** What a Slack read can depend on: a workspace, or with `conversationId`, a conversation in it. */
+type SlackSubresource = { teamId: string; conversationId?: string };
+
+/**
+ * The subresource ID a read reports: `workspace/<teamId>` for the workspace's metadata, its member
+ * directory, or a listing or search page naming no conversation, and
+ * `workspace/<teamId>/conversation/<conversationId>` for each conversation it listed, matched or
+ * read from. A conversation is named within the workspace it was read through, whose membership
+ * its check also requires.
+ */
+function slackSubresourceId({ teamId, conversationId }: SlackSubresource): string {
+  let fragments = [{ name: "workspace", id: teamId }];
+  if (conversationId !== undefined) fragments.push({ name: "conversation", id: conversationId });
+  return formatSubresourceId({ fragments });
+}
+
+/** What a slackSubresourceId() ID names; throws for any other ID. */
+function parseSlackSubresource(id: string): SlackSubresource {
+  let { namespace, fragments: [workspace, conversation, ...rest] } = parseSubresourceId(id);
+  if (namespace === undefined && rest.length === 0 && workspace.name === "workspace" &&
+      isWorkspaceId(workspace.id)) {
+    if (conversation === undefined) return { teamId: workspace.id };
+    if (conversation.name === "conversation") {
+      return { teamId: workspace.id, conversationId: conversation.id };
+    }
+  }
+  throw new Error("Not a Slack subresource ID.");
+}
+
+// How long an account reuses an answer about its access to a subresource, counted from when it
+// started asking Slack. Slack doesn't say when membership changes: a removal is noticed only once
+// the answer that allowed it expires, while a denial is kept briefly so that a new membership is
+// noticed soon.
+const SUBRESOURCE_ACCESS_ALLOWED_TTL_MS = 15 * 60_000;
+const SUBRESOURCE_ACCESS_DENIED_TTL_MS = 15_000;
+
+/** How long an access answer is reused, by whether it allowed (see the TTLs above). */
+function subresourceAccessTtl(allowed: boolean): number {
+  return allowed ? SUBRESOURCE_ACCESS_ALLOWED_TTL_MS : SUBRESOURCE_ACCESS_DENIED_TTL_MS;
+}
+
+/**
+ * Whether `read` succeeds for an account: false when Slack answers that the account cannot see
+ * what it asked for (see SlackApiError.isDenial), and a throw for any other failure, which leaves
+ * the account's access undetermined.
+ */
+async function slackAccess(read: () => Promise<unknown>): Promise<boolean> {
+  try {
+    await read();
+    return true;
+  } catch (error) {
+    if (error instanceof SlackApiError && error.isDenial) return false;
+    throw error;
+  }
+}
+
 // ── UserAccount DO: token storage + rotation ────────────────────────
 
 export class UserAccount extends DurableObject<Env> {
   // Serialize refresh, reconnect, and revoke because rotating refresh tokens are single-use.
   #credentialUpdate: Promise<void> = Promise.resolve();
+
+  // This account's answers about its own access to subresources, keyed by subresource and
+  // partitioned by the credentials that learned them (see #credentialsId), so an answer can't
+  // outlive a disconnect, nor survive a reconnect, which may sign in as another Slack user or
+  // workspace. Bypassed while the account holds no credentials.
+  #access = new KvTtlCache(this.ctx.storage.kv, () => this.#credentialsId(), { name: "access" });
+
+  // Names the credentials installed now, or undefined while there are none. Every install names
+  // its credentials afresh (see #writeGrant), and revoking deletes the name with everything else,
+  // so no load that started under earlier credentials can find the same name when it finishes. A
+  // token refresh renews the same grant, so it keeps the name. Credentials installed before names
+  // existed are named on first use.
+  #credentialsId(): string | undefined {
+    let kv = this.ctx.storage.kv;
+    if (!kv.get<SlackAccessToken>("accessToken")) return undefined;
+    let id = kv.get<string>("credentialsId");
+    if (id === undefined) {
+      id = crypto.randomUUID();
+      kv.put<string>("credentialsId", id);
+    }
+    return id;
+  }
 
   async #updateCredentials<T>(operation: () => Promise<T>): Promise<T> {
     let previous = this.#credentialUpdate;
@@ -347,16 +454,16 @@ export class UserAccount extends DurableObject<Env> {
   }
 
   /**
-   * Prepare for a reconnect/expansion flow: the next acceptAuthCode() replaces credentials and
-   * notifies via credentialsRestored() instead of complete().
+   * Prepare for a reconnect/expansion flow: the next acceptAuthCode() stages the new credentials
+   * and notifies via reconnectComplete() instead of complete(); commitReconnect() makes them live.
    */
   async prepareReconnect(initiationNonce: string, requestedScopes: string[]) {
-    this.ctx.storage.kv.put<boolean>("reconnecting", true);
     this.ctx.storage.kv.put<string[]>("requestedScopes", requestedScopes);
     this.ctx.storage.kv.put<StoredNonce>("nonce", {
       value: initiationNonce,
       expiresAt: Date.now() + INITIATION_NONCE_LIFETIME_MS,
       stage: "initiation",
+      reconnect: true,
     });
   }
 
@@ -364,6 +471,13 @@ export class UserAccount extends DurableObject<Env> {
     let granted = this.ctx.storage.kv.get<string[]>("grantedScopes");
     if (granted === undefined) return SUPPORTED_RESOURCES.map(resource => resource.urlPattern);
     return grantedResourcesFromScopes(granted);
+  }
+
+  /** Preserve legacy narrow grants when requesting new consent for metadata scopes. */
+  async getResourceUrlPatternsForReconnect(): Promise<string[]> {
+    let granted = this.ctx.storage.kv.get<string[]>("grantedScopes");
+    return granted === undefined ? SUPPORTED_RESOURCES.map(resource => resource.urlPattern)
+        : grantedResourcesFromScopes(granted, true);
   }
 
   async beginOAuthFlow(initiationNonce: string)
@@ -378,19 +492,25 @@ export class UserAccount extends DurableObject<Env> {
       value: oauthNonce,
       expiresAt: Date.now() + OAUTH_NONCE_LIFETIME_MS,
       stage: "oauth",
+      reconnect: stored.reconnect,
     });
     let scopes = this.ctx.storage.kv.get<string[]>("requestedScopes") ?? resourceUrlPatternsToScopes();
     return { oauthNonce, scopes };
   }
 
-  async acceptAuthCode(code: string, oauthNonce: string): Promise<boolean> {
+  /**
+   * Finishes the OAuth code exchange and returns the handoff for the page the browser lands on, or
+   * null when the callback's nonce doesn't match.
+   */
+  async acceptAuthCode(code: string, oauthNonce: string): Promise<ConnectHandoff | null> {
     let stored = this.ctx.storage.kv.get<StoredNonce>("nonce");
     if (!stored || stored.stage !== "oauth" ||
         Date.now() >= stored.expiresAt || !constantTimeEqual(stored.value, oauthNonce)) {
-      return false;
+      return null;
     }
     // Consume OAuth state before the network exchange to prevent callback replay.
     this.ctx.storage.kv.delete("nonce");
+    let reconnect = stored.reconnect;
 
     let completion = await this.#updateCredentials(async () => {
       if (!this.env.CLIENT_ID || !this.env.CLIENT_SECRET) {
@@ -405,28 +525,26 @@ export class UserAccount extends DurableObject<Env> {
       let grant = await exchangeAuthCode(
           code, this.env.CLIENT_ID, this.env.CLIENT_SECRET, getBaseUrl(this.env) + "/oauth");
 
-      this.ctx.storage.kv.put<SlackAccessToken>("accessToken", grant.accessToken);
-      if (grant.refreshToken) this.ctx.storage.kv.put<string>("refreshToken", grant.refreshToken);
-      this.ctx.storage.kv.put<string[]>("grantedScopes", grant.grantedScopes);
-      this.ctx.storage.kv.put<string>("userId", grant.userId);
-      this.ctx.storage.kv.put<string>("teamId", grant.teamId);
-      if (grant.teamName) this.ctx.storage.kv.put<string>("teamName", grant.teamName);
+      // The reconnect URL is a bearer capability, so the new grant is only staged until the Workshop
+      // has confirmed the browser that finished the flow is the owner's (see commitReconnect). Bound
+      // gadgets keep reading the current token meanwhile.
+      let stageId = reconnect
+          ? stageCredentials(this.ctx.storage.kv, grant, Date.now())
+          : undefined;
+      if (stageId === undefined) this.#writeGrant(grant);
       this.ctx.storage.kv.delete("requestedScopes");
-
-      let reconnecting = this.ctx.storage.kv.get<boolean>("reconnecting");
-      if (reconnecting) {
-        this.ctx.storage.kv.delete("reconnecting");
-      }
-      return { callback, grant, reconnecting: !!reconnecting };
+      return { callback, grant, stageId };
     });
 
-    if (completion.reconnecting) {
-      await completion.callback.credentialsRestored(completion.grant.accessToken.expires);
+    // Slack rotates short-lived access tokens silently and reports real auth failures via
+    // callback.credentialsExpired(), so omit expiresAt on both connect and reconnect.
+    let handoff: ConnectHandoff;
+    if (completion.stageId !== undefined) {
+      handoff = await completion.callback.reconnectComplete(completion.stageId);
     } else {
       try {
         let props: SlackUserImplProps = { userObjectId: this.ctx.id.toString() };
-        await completion.callback.complete(
-            this.ctx.exports.SlackUserImpl({ props }), completion.grant.accessToken.expires);
+        handoff = await completion.callback.complete(this.ctx.exports.SlackUserImpl({ props }));
       } catch (err) {
         await this.#updateCredentials(async () => {
           let storedToken = this.ctx.storage.kv.get<SlackAccessToken>("accessToken");
@@ -438,7 +556,35 @@ export class UserAccount extends DurableObject<Env> {
         throw err;
       }
     }
-    return true;
+    return handoff;
+  }
+
+  /** Makes the grant staged under `stageId` live; see GatekeeperUser.commitReconnect. */
+  async commitReconnect(stageId: string): Promise<void> {
+    await this.#updateCredentials(async () => {
+      let grant = commitStagedCredentials<SlackOAuthGrant>(this.ctx.storage.kv, Date.now(), stageId);
+      if (!grant) throw new Error("No reconnect is awaiting confirmation. Please try again.");
+      this.#writeGrant(grant);
+    });
+  }
+
+  #writeGrant(grant: SlackOAuthGrant) {
+    this.ctx.storage.kv.put<SlackAccessToken>("accessToken", grant.accessToken);
+    this.ctx.storage.kv.put<string>("credentialsId", crypto.randomUUID());
+    if (grant.refreshToken) this.ctx.storage.kv.put<string>("refreshToken", grant.refreshToken);
+    this.ctx.storage.kv.put<string[]>("grantedScopes", grant.grantedScopes);
+    this.ctx.storage.kv.put<string>("userId", grant.userId);
+    this.ctx.storage.kv.put<string>("teamId", grant.teamId);
+    if (grant.teamName) this.ctx.storage.kv.put<string>("teamName", grant.teamName);
+    else this.ctx.storage.kv.delete("teamName");
+    // A reconnect staged before this version may not contain the installation flag.
+    if (typeof grant.isEnterpriseInstall === "boolean") {
+      this.ctx.storage.kv.put("isEnterpriseInstall", grant.isEnterpriseInstall);
+    } else {
+      this.ctx.storage.kv.delete("isEnterpriseInstall");
+    }
+    if (grant.enterpriseId) this.ctx.storage.kv.put("enterpriseId", grant.enterpriseId);
+    else this.ctx.storage.kv.delete("enterpriseId");
   }
 
   async getUserId(): Promise<string> {
@@ -447,6 +593,15 @@ export class UserAccount extends DurableObject<Env> {
 
   async getTeamId(): Promise<string> {
     return this.ctx.storage.kv.get<string>("teamId") ?? "";
+  }
+
+  /** Installation identity is distinct from the workspace selected by a resource binding. */
+  async getInstallation(): Promise<SlackInstallation> {
+    return {
+      teamId: await this.getTeamId(),
+      isEnterpriseInstall: this.ctx.storage.kv.get<boolean>("isEnterpriseInstall"),
+      enterpriseId: this.ctx.storage.kv.get<string>("enterpriseId"),
+    };
   }
 
   /** Refresh rotating tokens shortly before expiry. */
@@ -489,6 +644,43 @@ export class UserAccount extends DurableObject<Env> {
     return result.accessToken;
   }
 
+  /**
+   * Whether this account can read each subresource (see slackSubresourceId), in order: a workspace
+   * when it is one of this account's workspaces, and a conversation when its workspace is and Slack
+   * opens the conversation for this account there. An allowed answer is reused for up to
+   * SUBRESOURCE_ACCESS_ALLOWED_TTL_MS and a denial for up to SUBRESOURCE_ACCESS_DENIED_TTL_MS,
+   * until credentials are next installed. Throws for an ID it can't check, or when access can't be
+   * determined, which is never reused.
+   */
+  async checkSubresourceAccess(subresources: string[]): Promise<boolean[]> {
+    // Parsed before anything is asked, so an ID this account can't check is refused outright.
+    let parsed = new Map(subresources.map(id => [id, parseSlackSubresource(id)] as const));
+    let api = new SlackApi(async () => (await this.getAccessToken()).token,
+        { installation: () => this.getInstallation() });
+    // One client per workspace, whose membership proof (see SlackApi.workspaceTeamId) answers the
+    // workspace and is reused by its conversation lookups under the same token.
+    let workspaces = new Map<string, { api: SlackApi; allowed: boolean }>();
+    for (let { teamId } of parsed.values()) {
+      if (workspaces.has(teamId)) continue;
+      let teamApi = api.forWorkspace(teamId);
+      let allowed = await this.#access.cached(slackSubresourceId({ teamId }), subresourceAccessTtl,
+          () => slackAccess(() => teamApi.workspaceTeamId()));
+      workspaces.set(teamId, { api: teamApi, allowed });
+    }
+    // A conversation in a workspace the account is not in is denied without asking about it.
+    let conversations = [...parsed].filter(([, { teamId, conversationId }]) =>
+        conversationId !== undefined && workspaces.get(teamId)!.allowed);
+    let answers = await mapWithConcurrency(conversations, ([id, { teamId, conversationId }]) =>
+        this.#access.cached(id, subresourceAccessTtl, () =>
+            slackAccess(() => workspaces.get(teamId)!.api.getConversationInfo(conversationId!))));
+    let conversationAccess = new Map(conversations.map(([id], index) => [id, answers[index]]));
+    return subresources.map(id => {
+      let { teamId, conversationId } = parsed.get(id)!;
+      return workspaces.get(teamId)!.allowed &&
+          (conversationId === undefined || conversationAccess.get(id)!);
+    });
+  }
+
   async alarm(): Promise<void> {
     if (!this.ctx.storage.kv.get<SlackAccessToken>("accessToken")) {
       this.ctx.storage.deleteAll();
@@ -519,6 +711,48 @@ function createAccessTokenGetter(
   };
 }
 
+function accountApi(account: DurableObjectStub<UserAccount>): SlackApi {
+  return new SlackApi(createAccessTokenGetter(() => account), {
+    installation: () => account.getInstallation(),
+  });
+}
+
+// Legacy facets did not retain the workspace from their URL. Recover only a known workspace or
+// an unambiguous selection, then persist it independently of credentials/reconnects.
+async function boundWorkspaceId(
+    ctx: DurableObjectState, account: DurableObjectStub<UserAccount>, selected?: string,
+    domain?: string): Promise<string> {
+  let pinned = ctx.storage.kv.get<string>("boundTeamId");
+  if (pinned) return pinned;
+  let teamId = selected;
+  if (!teamId) {
+    let legacyTeam = await account.getTeamId();
+    if (isWorkspaceId(legacyTeam)) teamId = legacyTeam;
+    else if (domain) teamId = await accountApi(account).workspaceIdForDomain(domain);
+    else {
+      let workspaces = await accountApi(account).listWorkspaces();
+      if (workspaces.length === 1) teamId = workspaces[0].id;
+    }
+  }
+  if (!isWorkspaceId(teamId)) {
+    throw new Error("This legacy Slack connection has no unambiguous workspace. Add it again and choose a workspace.");
+  }
+  // Another concurrent invocation may have completed recovery while the provider calls awaited.
+  pinned = ctx.storage.kv.get<string>("boundTeamId");
+  if (pinned) return pinned;
+  ctx.storage.kv.put("boundTeamId", teamId);
+  return teamId;
+}
+
+function boundApi(
+    ctx: DurableObjectState, account: DurableObjectStub<UserAccount>, teamId?: string,
+    domain?: string): SlackApi {
+  return new SlackApi(createAccessTokenGetter(() => account), {
+    installation: () => account.getInstallation(),
+    teamId: () => boundWorkspaceId(ctx, account, teamId, domain),
+  });
+}
+
 // ── SlackUserImpl: maps resource URLs to gatekeeper classes ─────────
 
 type SlackUserImplProps = {
@@ -534,17 +768,19 @@ export class SlackUserImpl extends WorkerEntrypoint<Env, SlackUserImplProps>
   }
 
   #api(): SlackApi {
-    return new SlackApi(createAccessTokenGetter(() => this.#account()));
+    return accountApi(this.#account());
   }
 
   async describe(): Promise<AccountDescription> {
     let account = this.#account();
     let userIdPromise = account.getUserId();
-    let teamIdPromise = account.getTeamId();
+    let installationPromise = account.getInstallation();
     let grantedPromise = account.getGrantedResourceUrlPatterns();
+    let installation = await installationPromise;
     let description = await this.#api().getAccountDescription(
-        await userIdPromise, await teamIdPromise);
+        await userIdPromise, installation);
     description.grantedResourceUrlPatterns = await grantedPromise;
+    description.grantedResourceTypeIds = getGrantedResourceTypeIds(description, SUPPORTED_RESOURCES);
     return description;
   }
 
@@ -575,6 +811,8 @@ export class SlackUserImpl extends WorkerEntrypoint<Env, SlackUserImplProps>
         conversationId,
         threadTs,
         permalink: url,
+        teamId: await this.#api().workspaceIdForDomain(parsed.hostname.slice(0, -".slack.com".length)),
+        reportsSubresources: true,
       };
       return {
         class: this.ctx.exports.SlackThreadGatekeeperImpl({ props }),
@@ -584,18 +822,24 @@ export class SlackUserImpl extends WorkerEntrypoint<Env, SlackUserImplProps>
 
     if (parsed.hostname === "app.slack.com" && parsed.pathname.startsWith("/client/")) {
       let segments = parsed.pathname.split("/").filter(Boolean);
+      let teamId = decodeURIComponent(segments[1] ?? "");
+      if (!isWorkspaceId(teamId)) throw new Error("Select a Slack workspace, not an enterprise.");
       let conversationId = segments[2];
       if (conversationId) {
         let props: SlackConversationGatekeeperImplProps = {
           userObjectId: this.ctx.props.userObjectId,
           conversationId: decodeURIComponent(conversationId),
+          teamId,
+          reportsSubresources: true,
         };
         return {
           class: this.ctx.exports.SlackConversationGatekeeperImpl({ props }),
           resource: CONVERSATION_RESOURCE,
         };
       }
-      let props: SlackWorkspaceGatekeeperImplProps = { userObjectId: this.ctx.props.userObjectId };
+      let props: SlackWorkspaceGatekeeperImplProps = {
+        userObjectId: this.ctx.props.userObjectId, teamId, reportsSubresources: true,
+      };
       return {
         class: this.ctx.exports.SlackWorkspaceGatekeeperImpl({ props }),
         resource: WORKSPACE_RESOURCE,
@@ -606,6 +850,7 @@ export class SlackUserImpl extends WorkerEntrypoint<Env, SlackUserImplProps>
   }
 
   async startResourceConfigurator(resourceUrlPattern: string): Promise<ResourceConfiguratorFrame> {
+    resourceUrlPattern = resourceTypeUrlPattern(await this.getSupportedResources(), resourceUrlPattern);
     if (resourceUrlPattern === WORKSPACE_RESOURCE.urlPattern) {
       return {
         iframeHtml: WORKSPACE_CONFIGURATOR_HTML,
@@ -613,10 +858,9 @@ export class SlackUserImpl extends WorkerEntrypoint<Env, SlackUserImplProps>
       };
     }
     if (resourceUrlPattern === CONVERSATION_RESOURCE.urlPattern) {
-      let teamId = await this.#account().getTeamId();
       return {
         iframeHtml: CONVERSATION_CONFIGURATOR_HTML,
-        ui: new RpcStub(new ConversationConfiguratorUI(this.#api(), teamId)),
+        ui: new RpcStub(new ConversationConfiguratorUI(this.#api())),
       };
     }
     if (resourceUrlPattern === THREAD_RESOURCE.urlPattern) {
@@ -631,17 +875,22 @@ export class SlackUserImpl extends WorkerEntrypoint<Env, SlackUserImplProps>
   async reconnect(): Promise<{ url: string }> {
     let account = this.#account();
     let initiationNonce = generateNonce();
-    let requestedScopes = resourceUrlPatternsToScopes(await account.getGrantedResourceUrlPatterns());
+    let requestedScopes = resourceUrlPatternsToScopes(await account.getResourceUrlPatternsForReconnect());
     await account.prepareReconnect(initiationNonce, requestedScopes);
     return { url: `${getBaseUrl(this.env)}/${this.ctx.props.userObjectId}/${initiationNonce}` };
   }
 
-  async ensureResources(resourceUrlPatterns: string[]): Promise<{ url?: string }> {
+  async commitReconnect(stageId: string): Promise<void> {
+    await this.#account().commitReconnect(stageId);
+  }
+
+  async ensureResources(resourceTypeIds: string[]): Promise<{ url?: string }> {
+    let resourceUrlPatterns = resourceTypeIds.map(id => resourceTypeUrlPattern(SUPPORTED_RESOURCES, id));
     let account = this.#account();
     let granted = new Set(await account.getGrantedResourceUrlPatterns());
     if (resourceUrlPatterns.every(pattern => granted.has(pattern))) return {};
 
-    let union = new Set([...granted, ...resourceUrlPatterns]);
+    let union = new Set([...await account.getResourceUrlPatternsForReconnect(), ...resourceUrlPatterns]);
     let requestedScopes = resourceUrlPatternsToScopes([...union]);
     let initiationNonce = generateNonce();
     await account.prepareReconnect(initiationNonce, requestedScopes);
@@ -653,10 +902,10 @@ export class SlackUserImpl extends WorkerEntrypoint<Env, SlackUserImplProps>
   }
 
   /**
-   * Mint a verifier representing this account, used by the Slack gatekeepers' addObserver to confirm
-   * a prospective observer may read a bound conversation (and, for workspace bindings, the workspace
-   * and each observed conversation). The verifier carries this user's own account id, so the access
-   * checks run against the observer's *own* Slack token.
+   * Mint a verifier representing this account, used by the Slack gatekeepers' verifyObserverAccess
+   * and addObserver to confirm a prospective observer may read a workspace or conversation. The
+   * verifier carries this user's own account id, so the access checks run against the observer's
+   * *own* Slack token.
    */
   @skipRpcValidation()
   async getVerifier(): Promise<Fetcher<GatekeeperUserVerifier>> {
@@ -667,63 +916,95 @@ export class SlackUserImpl extends WorkerEntrypoint<Env, SlackUserImplProps>
 
 // ── Verifier ────────────────────────────────────────────────────────
 //
-// Slack uses the "ACL check (single unit)" observer strategy for conversation and thread bindings
-// (each is one conversation, and a thread inherits its conversation's ACL), and "data-set tracking
-// (by conversation)" for workspace bindings (see the gatekeeper impls' observer methods). Both
-// reduce to per-observer access questions answered against the observer's *own* token:
-//   - getTeamId(): the workspace the observer's token belongs to, gating workspace membership.
-//   - hasConversationAccess(id): conversations.info succeeds for the observer. Public channels
-//     resolve for any workspace member; private channels, DMs, and group DMs resolve only for
-//     members/participants — honoring Slack's ACL. Conversation IDs are globally unique, so this
-//     also rejects a conversation in a different workspace.
-// The overseer only ever hands this verifier back to a Slack gatekeeper, which may therefore trust
-// the boolean results.
+// Every read reports the workspace or conversations it disclosed (see slackSubresourceId), and
+// verifyObserverAccess() asks each observer's checkSubresourceAccess(), which their own
+// UserAccount answers with their own token, reusing recent answers:
+//   - a workspace: the app is deployed there and the observer belongs to that workspace.
+//   - a conversation: that, and conversations.info succeeds for the observer in that workspace.
+//     Public channels resolve for any workspace member; private channels, DMs, and group DMs
+//     resolve only for members/participants — honoring Slack's ACL. The selected workspace is
+//     checked independently because an org token may resolve conversations in several workspaces.
+// hasWorkspaceAccess and hasConversationAccess answer the same questions live for addObserver,
+// which keeps checking what reads recorded before they reported subresources (see the gatekeeper
+// impls). The overseer only ever hands this verifier back to a Slack gatekeeper, which may
+// therefore trust the results.
 
 type SlackVerifierProps = {
   userObjectId: string;
 };
 
 /**
- * The non-standard methods the Slack gatekeepers call on their own verifier (see addObserver). Not
- * part of the generic GatekeeperUserVerifier contract.
+ * The non-standard methods the Slack gatekeepers call on their own verifier (see
+ * verifyObserverAccess and addObserver). Not part of the generic GatekeeperUserVerifier contract.
  */
 export interface SlackVerifierApi extends GatekeeperUserVerifier {
-  getTeamId(): Promise<string | null>;
-  hasConversationAccess(conversationId: string): Promise<boolean>;
+  hasWorkspaceAccess(teamId: string): Promise<boolean>;
+  hasConversationAccess(conversationId: string, teamId: string): Promise<boolean>;
+  /**
+   * Whether the observer's account can read each subresource, in order, reusing recent answers
+   * (see UserAccount.checkSubresourceAccess). Throws for an ID it can't check, or when access
+   * can't be determined (expired credentials, a missing scope, a rate limit).
+   */
+  checkSubresourceAccess(subresources: string[]): Promise<boolean[]>;
 }
 
 @validateRpc()
 export class SlackVerifier extends WorkerEntrypoint<Env, SlackVerifierProps>
     implements SlackVerifierApi {
-  #api(): SlackApi {
-    let account = this.ctx.exports.UserAccount.get(
+  #account(): DurableObjectStub<UserAccount> {
+    return this.ctx.exports.UserAccount.get(
         this.ctx.exports.UserAccount.idFromString(this.ctx.props.userObjectId));
-    return new SlackApi(createAccessTokenGetter(() => account));
+  }
+
+  #api(): SlackApi {
+    return accountApi(this.#account());
   }
 
   /**
-   * The observer's workspace team id, or null if their token is broken/expired (a token that can't
-   * demonstrate access is treated as "no access" rather than failing the whole open; the observer is
-   * re-checked on their next open).
+   * The observer's membership in a selected workspace, or false if their token cannot demonstrate
+   * access. The observer is re-checked on their next open.
    */
-  async getTeamId(): Promise<string | null> {
+  async hasWorkspaceAccess(teamId: string): Promise<boolean> {
     try {
-      return (await this.#api().authedTeamId()) || null;
+      return await this.#api().hasWorkspaceAccess(teamId);
     } catch (error) {
-      if (error instanceof SlackApiError && error.isAuthError) return null;
+      if (error instanceof SlackApiError && (error.isAuthError || error.isAccessError)) return false;
       throw error;
     }
   }
 
-  async hasConversationAccess(conversationId: string): Promise<boolean> {
+  async hasConversationAccess(conversationId: string, teamId: string): Promise<boolean> {
     try {
-      await this.#api().getConversationInfo(conversationId);
+      await this.#api().forWorkspace(teamId).getConversationInfo(conversationId);
       return true;
     } catch (error) {
       if (error instanceof SlackApiError && (error.isAccessError || error.isAuthError)) return false;
       throw error;
     }
   }
+
+  async checkSubresourceAccess(subresources: string[]): Promise<boolean[]> {
+    return this.#account().checkSubresourceAccess(subresources);
+  }
+}
+
+// Admits an observer only if their own account can read every subresource, as its UserAccount
+// last learned (see UserAccount.checkSubresourceAccess).
+const checkSlackSubresourceAccess = observerAccessVerifier({
+  hasCollectionAccess: (verifier: Fetcher<SlackVerifierApi>, subresources: readonly string[]) =>
+      verifier.checkSubresourceAccess([...subresources]),
+});
+
+/**
+ * Every Slack binding's verifyObserverAccess(): fails the whole call for an ID no Slack read
+ * reports (see slackSubresourceId), before asking any observer, then admits each observer whose
+ * own account can read every subresource.
+ */
+async function verifySlackObserverAccess(
+    observers: { id: string; verifier: Fetcher<GatekeeperUserVerifier> }[],
+    subresources: string[]): Promise<{ allowedObserverIds: string[] }> {
+  for (let id of subresources) parseSlackSubresource(id);
+  return checkSlackSubresourceAccess(observers, subresources);
 }
 
 // Slack message permalinks encode ts as p<seconds><6-digit-microseconds>.
@@ -738,33 +1019,27 @@ function messageIdToTs(messageId: string): string {
 type SlackSessionContext = {
   api: SlackApi;
   approvalQueue: RpcStub<ApprovalQueue>;
-  // Set for workspace bindings only: routes conversation-scoped observations through the gatekeeper
-  // so it can record which conversations were revealed and exclude observers who cannot access them.
-  // Undefined for single-unit conversation/thread bindings, whose whole resource is verified up
-  // front. Held by in-process reference (the session runs in the gatekeeper's own isolate), so it is
-  // copied — not duped — across dupSessionContext.
-  tracker?: SlackWorkspaceGatekeeperImpl;
 };
 
 function dupSessionContext(ctx: SlackSessionContext): SlackSessionContext {
-  return { api: ctx.api, approvalQueue: ctx.approvalQueue.dup(), tracker: ctx.tracker };
+  return { api: ctx.api, approvalQueue: ctx.approvalQueue.dup() };
 }
 
-// Authorize a conversation-scoped observation. For workspace bindings this records the revealed
-// conversations as observed data sets and excludes observers lacking access to a newly-seen one; for
-// single-unit bindings it is a plain authorizeObservation. `conversationIds` may be empty for
-// workspace-level reads (workspace metadata, member directory) any member may see. Every read that
-// reveals conversation identity or content should go through this rather than calling
-// approvalQueue.authorizeObservation directly.
-async function authorizeConversationObservation(
-    ctx: SlackSessionContext, conversationIds: string[],
-    description: ObservationDescription): Promise<void> {
-  if (ctx.tracker) {
-    await ctx.tracker.authorizeConversationObservation(
-        ctx.approvalQueue, conversationIds, description);
-  } else {
-    await ctx.approvalQueue.authorizeObservation(description);
-  }
+/**
+ * Authorize a read, reporting what it disclosed as subresources (see slackSubresourceId): each
+ * conversation it listed, matched or read from, or with `"workspace"`, the workspace, for a read
+ * that disclosed nothing narrower (workspace metadata, the member directory, a listing or search
+ * page naming no conversation). Every read authorizes through here, which makes subresources
+ * required; an empty list would report the read as unrestricted, so it is refused.
+ */
+async function observe(
+    ctx: SlackSessionContext, disclosed: readonly string[] | "workspace",
+    description: Omit<ObservationDescription, "subresources">): Promise<void> {
+  let teamId = await ctx.api.workspaceTeamId();
+  let subresources = disclosed === "workspace" ? [slackSubresourceId({ teamId })]
+      : [...new Set(disclosed)].map(conversationId => slackSubresourceId({ teamId, conversationId }));
+  if (subresources.length === 0) throw new Error("A Slack read must report what it disclosed.");
+  await ctx.approvalQueue.authorizeObservation({ ...description, subresources });
 }
 
 function truncate(text: string, max = 200): string {
@@ -856,16 +1131,23 @@ function unreachableAction(): never {
 
 type SlackWorkspaceGatekeeperImplProps = {
   userObjectId: string;
+  teamId?: string;
+  /**
+   * Set on bindings created since every read reported its subresources, which therefore have no
+   * legacy observer history (see getHistoricalSubresources). Absent on older bindings, whose props
+   * an earlier version minted.
+   */
+  reportsSubresources?: true;
 };
 
-// A tracked conversation is "pending" while an observation revealing it is in flight, and "observed"
-// once that observation has been authorized (see #prepareConversationObservation).
+// Recorded by reads made before they reported subresources: "pending" while an observation
+// revealing the conversation was in flight (or after it failed), "observed" once it was
+// authorized. Both are legacy history, which nothing writes or clears any longer.
 type TrackedConversationState = "pending" | "observed";
 
 @validateRpc()
 export class SlackWorkspaceGatekeeperImpl extends DurableObject<Env, SlackWorkspaceGatekeeperImplProps>
     implements Gatekeeper<SlackWorkspaceSession> {
-  #apiInstance?: SlackApi;
 
   #account(): DurableObjectStub<UserAccount> {
     return this.ctx.exports.UserAccount.get(
@@ -873,7 +1155,7 @@ export class SlackWorkspaceGatekeeperImpl extends DurableObject<Env, SlackWorksp
   }
 
   #api(): SlackApi {
-    return this.#apiInstance ??= new SlackApi(createAccessTokenGetter(() => this.#account()));
+    return boundApi(this.ctx, this.#account(), this.ctx.props.teamId);
   }
 
   async describe(): Promise<ResourceDescription> {
@@ -896,28 +1178,19 @@ export class SlackWorkspaceGatekeeperImpl extends DurableObject<Env, SlackWorksp
   }
 
   async startSession(approvalQueue: RpcStub<ApprovalQueue>): Promise<SlackWorkspaceSession> {
-    return new SlackWorkspaceSessionImpl(
-        { api: this.#api(), approvalQueue: approvalQueue.dup(), tracker: this });
+    return new SlackWorkspaceSessionImpl({ api: this.#api(), approvalQueue: approvalQueue.dup() });
   }
 
-  // ── Observer tracking (data-set tracking by conversation) ─────────
+  // ── Observers ─────────────────────────────────────────────────────
   //
-  // A workspace binding spans many conversations with distinct ACLs (public/private channels, DMs),
-  // so we track which conversations' data the Gadget has actually observed and verify each observer
-  // against them. addObserver requires workspace membership (so workspace metadata and the member
-  // directory are fine to show) plus access to every already-observed conversation; later, the first
-  // observation revealing a *new* conversation excludes any observer lacking access to it (see
-  // #prepareConversationObservation). Verified observers are remembered (their verifier stored) so the
-  // forward-exclusion check can run. The overseer re-runs addObserver on every open, catching loss
-  // of access promptly.
-
-  #observerKey(id: string): string { return `observer:${id}`; }
-  #trackedConversationKey(id: string): string { return `trackedConversation:${id}`; }
-
-  #isConversationObserved(conversationId: string): boolean {
-    return this.ctx.storage.kv.get<TrackedConversationState>(
-        this.#trackedConversationKey(conversationId)) === "observed";
-  }
+  // A workspace binding spans many conversations with distinct ACLs (public/private channels,
+  // DMs), so every read reports each conversation it disclosed, or the workspace when it disclosed
+  // none (see observe), and verifyObserverAccess() checks the observer's own access to each.
+  //
+  // Reads made before they reported subresources relied on addObserver() instead: it requires
+  // workspace membership (for workspace metadata and the member directory) plus access to every
+  // conversation those reads recorded, pending or observed. The overseer still runs it on every
+  // open; history export cannot replace it when legacy observations were not recorded.
 
   #listTrackedConversations(): string[] {
     let prefix = "trackedConversation:";
@@ -925,87 +1198,53 @@ export class SlackWorkspaceGatekeeperImpl extends DurableObject<Env, SlackWorksp
         .map(([key]) => key.slice(prefix.length));
   }
 
-  *#listObservers(): IterableIterator<[string, Fetcher<SlackVerifierApi>]> {
-    let prefix = "observer:";
-    for (let [key, verifier] of this.ctx.storage.kv.list<Fetcher<SlackVerifierApi>>({ prefix })) {
-      yield [key.slice(prefix.length), verifier];
-    }
-  }
-
-  // Marks not-yet-observed conversations pending and returns the current observers who cannot access
-  // one of them, plus a commit() promoting them to observed. Conversations stay pending (and are
-  // rechecked on retry) until commit() runs, so an observation the overseer blocks is not recorded
-  // as revealed.
-  async #prepareConversationObservation(conversationIds: string[]):
-      Promise<{ excludeObservers?: string[]; commit(): void }> {
-    let pending = [...new Set(conversationIds)].filter(id => !this.#isConversationObserved(id));
-    if (pending.length === 0) return { commit() {} };
-    for (let id of pending) {
-      let key = this.#trackedConversationKey(id);
-      if (this.ctx.storage.kv.get<TrackedConversationState>(key) === undefined) {
-        this.ctx.storage.kv.put<TrackedConversationState>(key, "pending");
-      }
-    }
-    let excluded: string[] = [];
-    for (let [id, verifier] of this.#listObservers()) {
-      let access = await mapWithConcurrency(pending, cid => verifier.hasConversationAccess(cid));
-      if (!access.every(hasAccess => hasAccess)) excluded.push(id);
-    }
-    return {
-      excludeObservers: excluded.length > 0 ? excluded : undefined,
-      commit: () => {
-        for (let id of pending) {
-          this.ctx.storage.kv.put<TrackedConversationState>(this.#trackedConversationKey(id), "observed");
-        }
-      },
-    };
-  }
-
-  /**
-   * Routes a conversation-scoped observation through data-set tracking (see the class comment).
-   * Called in-process by the workspace session and its child capabilities via
-   * authorizeConversationObservation.
-   */
-  async authorizeConversationObservation(
-      queue: RpcStub<ApprovalQueue>, conversationIds: string[],
-      description: ObservationDescription): Promise<void> {
-    let check = conversationIds.length > 0
-        ? await this.#prepareConversationObservation(conversationIds)
-        : { excludeObservers: undefined, commit() {} };
-    await queue.authorizeObservation({ ...description, excludeObservers: check.excludeObservers });
-    check.commit();
-  }
-
-  async addObserver(id: string, user: Fetcher<GatekeeperUserVerifier>): Promise<void> {
+  async addObserver(_id: string, user: Fetcher<GatekeeperUserVerifier>): Promise<void> {
     let verifier = user as unknown as Fetcher<SlackVerifierApi>;
-    let boundTeamId = await this.#account().getTeamId();
-    let observerTeamId = await verifier.getTeamId();
-    if (!observerTeamId || observerTeamId !== boundTeamId) {
+    let boundTeamId = await this.#api().workspaceTeamId();
+    if (!(await verifier.hasWorkspaceAccess(boundTeamId))) {
       throw new Error(
           "This collaborator is not a member of the connected Slack workspace, so they cannot be " +
           "allowed to observe it.");
     }
-    // Loop until no new conversations appear mid-check (concurrent observations may add more).
-    let checked = new Set<string>();
-    while (true) {
-      let conversationIds = this.#listTrackedConversations().filter(cid => !checked.has(cid));
-      if (conversationIds.length === 0) {
-        this.ctx.storage.kv.put(this.#observerKey(id), verifier);
-        return;
-      }
-      let access = await mapWithConcurrency(
-          conversationIds, cid => verifier.hasConversationAccess(cid));
-      if (access.some(hasAccess => !hasAccess)) {
-        throw new Error(
-            "This collaborator does not have access to a Slack conversation whose data this workspace " +
-            "has read, so they cannot be allowed to observe it.");
-      }
-      for (let cid of conversationIds) checked.add(cid);
+    let access = await mapWithConcurrency(
+        this.#listTrackedConversations(), cid => verifier.hasConversationAccess(cid, boundTeamId));
+    if (access.some(hasAccess => !hasAccess)) {
+      throw new Error(
+          "This collaborator does not have access to a Slack conversation whose data this workspace " +
+          "has read, so they cannot be allowed to observe it.");
     }
   }
 
+  /** Drops the verifier an earlier version stored for this observer; none is stored now. */
   async removeObserver(id: string): Promise<void> {
-    this.ctx.storage.kv.delete(this.#observerKey(id));
+    this.ctx.storage.kv.delete(`observer:${id}`);
+  }
+
+  async verifyObserverAccess(
+      observers: { id: string; verifier: Fetcher<GatekeeperUserVerifier> }[],
+      subresources: string[]): Promise<{ allowedObserverIds: string[] }> {
+    return verifySlackObserverAccess(observers, subresources);
+  }
+
+  /**
+   * Export recorded legacy requirements without consulting today's account or changing storage.
+   * The old tracker proves a disclosure only when it names a conversation; workspace-only reads
+   * and unused bindings left the same state, so an empty tracker cannot prove an empty history.
+   */
+  async getHistoricalSubresources(): Promise<string[]> {
+    if (this.ctx.props.reportsSubresources) return [];
+    let conversations = this.#listTrackedConversations();
+    if (conversations.length === 0) {
+      throw new Error("This Slack binding's legacy observation history was not recorded completely.");
+    }
+    let teamId = this.ctx.storage.kv.get<string>("boundTeamId") ?? this.ctx.props.teamId;
+    if (!isWorkspaceId(teamId)) {
+      throw new Error("This Slack binding's historical workspace was not recorded.");
+    }
+    return [
+      slackSubresourceId({ teamId }),
+      ...conversations.map(conversationId => slackSubresourceId({ teamId, conversationId })),
+    ];
   }
 
   applyAction(): Promise<void> { return unreachableAction(); }
@@ -1016,13 +1255,15 @@ export class SlackWorkspaceGatekeeperImpl extends DurableObject<Env, SlackWorksp
 type SlackConversationGatekeeperImplProps = {
   userObjectId: string;
   conversationId: string;
+  teamId?: string;
+  /** See SlackWorkspaceGatekeeperImplProps.reportsSubresources. */
+  reportsSubresources?: true;
 };
 
 @validateRpc()
 export class SlackConversationGatekeeperImpl
     extends DurableObject<Env, SlackConversationGatekeeperImplProps>
     implements Gatekeeper<SlackConversation> {
-  #apiInstance?: SlackApi;
 
   #account(): DurableObjectStub<UserAccount> {
     return this.ctx.exports.UserAccount.get(
@@ -1030,13 +1271,13 @@ export class SlackConversationGatekeeperImpl
   }
 
   #api(): SlackApi {
-    return this.#apiInstance ??= new SlackApi(createAccessTokenGetter(() => this.#account()));
+    return boundApi(this.ctx, this.#account(), this.ctx.props.teamId);
   }
 
   async describe(): Promise<ResourceDescription> {
-    let teamIdPromise = this.#account().getTeamId();
-    let info = await this.#api().getConversationInfo(this.ctx.props.conversationId);
-    let teamId = await teamIdPromise;
+    let api = this.#api();
+    let info = await api.getConversationInfo(this.ctx.props.conversationId);
+    let teamId = await api.workspaceTeamId();
     let title = info.name ? `#${info.name}` : conversationLabel(info);
     return {
       url: `https://app.slack.com/client/${teamId}/${info.id}`,
@@ -1062,15 +1303,15 @@ export class SlackConversationGatekeeperImpl
   }
 
   /**
-   * Observer tracking: "ACL check (single unit)". The binding is one conversation, so we simply
-   * confirm the observer can read it with their own token (see SlackVerifier). Nothing read later
-   * could be outside that conversation, so no observers are tracked, no excludeObservers is set, and
-   * removeObserver is an idempotent no-op. The overseer re-runs addObserver on every open, catching
-   * loss of access promptly.
+   * Observer tracking: "ACL check (single unit)". The binding is one conversation, which every
+   * read reports (see verifyObserverAccess). Reads made before they did relied on this check
+   * instead, so it is kept for them: the observer can read the conversation with their own token
+   * (see SlackVerifier). Nothing is tracked and removeObserver is an idempotent no-op.
    */
   async addObserver(_id: string, user: Fetcher<GatekeeperUserVerifier>): Promise<void> {
     let verifier = user as unknown as Fetcher<SlackVerifierApi>;
-    if (!(await verifier.hasConversationAccess(this.ctx.props.conversationId))) {
+    let teamId = await this.#api().workspaceTeamId();
+    if (!(await verifier.hasConversationAccess(this.ctx.props.conversationId, teamId))) {
       throw new Error(
           "This collaborator does not have access to the connected Slack conversation, so they " +
           "cannot be allowed to observe data this workspace read from it.");
@@ -1078,6 +1319,18 @@ export class SlackConversationGatekeeperImpl
   }
 
   async removeObserver(_id: string): Promise<void> {}
+
+  async verifyObserverAccess(
+      observers: { id: string; verifier: Fetcher<GatekeeperUserVerifier> }[],
+      subresources: string[]): Promise<{ allowedObserverIds: string[] }> {
+    return verifySlackObserverAccess(observers, subresources);
+  }
+
+  /** Legacy reads did not record whether this conversation's data was ever observed. */
+  async getHistoricalSubresources(): Promise<string[]> {
+    if (this.ctx.props.reportsSubresources) return [];
+    throw new Error("This Slack binding's legacy observation history was not recorded completely.");
+  }
 
   applyAction(): Promise<void> { return unreachableAction(); }
   rejectAction(): Promise<void> { return unreachableAction(); }
@@ -1089,12 +1342,14 @@ type SlackThreadGatekeeperImplProps = {
   conversationId: string;
   threadTs: string;
   permalink: string;
+  teamId?: string;
+  /** See SlackWorkspaceGatekeeperImplProps.reportsSubresources. */
+  reportsSubresources?: true;
 };
 
 @validateRpc()
 export class SlackThreadGatekeeperImpl extends DurableObject<Env, SlackThreadGatekeeperImplProps>
     implements Gatekeeper<SlackThread> {
-  #apiInstance?: SlackApi;
 
   #account(): DurableObjectStub<UserAccount> {
     return this.ctx.exports.UserAccount.get(
@@ -1102,7 +1357,8 @@ export class SlackThreadGatekeeperImpl extends DurableObject<Env, SlackThreadGat
   }
 
   #api(): SlackApi {
-    return this.#apiInstance ??= new SlackApi(createAccessTokenGetter(() => this.#account()));
+    let domain = new URL(this.ctx.props.permalink).hostname.slice(0, -".slack.com".length);
+    return boundApi(this.ctx, this.#account(), this.ctx.props.teamId, domain);
   }
 
   async describe(): Promise<ResourceDescription> {
@@ -1138,14 +1394,15 @@ export class SlackThreadGatekeeperImpl extends DurableObject<Env, SlackThreadGat
   }
 
   /**
-   * Observer tracking: "ACL check (single unit)". A thread inherits its conversation's ACL, so we
-   * confirm the observer can read that conversation with their own token (see SlackVerifier). Nothing
-   * read later could be outside it, so no observers are tracked and removeObserver is an idempotent
-   * no-op. The overseer re-runs addObserver on every open, catching loss of access promptly.
+   * Observer tracking: "ACL check (single unit)". A thread inherits its conversation's ACL, which
+   * every read reports (see verifyObserverAccess). Reads made before they did relied on this check
+   * instead, so it is kept for them: the observer can read that conversation with their own token
+   * (see SlackVerifier). Nothing is tracked and removeObserver is an idempotent no-op.
    */
   async addObserver(_id: string, user: Fetcher<GatekeeperUserVerifier>): Promise<void> {
     let verifier = user as unknown as Fetcher<SlackVerifierApi>;
-    if (!(await verifier.hasConversationAccess(this.ctx.props.conversationId))) {
+    let teamId = await this.#api().workspaceTeamId();
+    if (!(await verifier.hasConversationAccess(this.ctx.props.conversationId, teamId))) {
       throw new Error(
           "This collaborator does not have access to the Slack conversation containing this " +
           "thread, so they cannot be allowed to observe data this workspace read from it.");
@@ -1153,6 +1410,18 @@ export class SlackThreadGatekeeperImpl extends DurableObject<Env, SlackThreadGat
   }
 
   async removeObserver(_id: string): Promise<void> {}
+
+  async verifyObserverAccess(
+      observers: { id: string; verifier: Fetcher<GatekeeperUserVerifier> }[],
+      subresources: string[]): Promise<{ allowedObserverIds: string[] }> {
+    return verifySlackObserverAccess(observers, subresources);
+  }
+
+  /** Legacy reads did not record whether this thread's data was ever observed. */
+  async getHistoricalSubresources(): Promise<string[]> {
+    if (this.ctx.props.reportsSubresources) return [];
+    throw new Error("This Slack binding's legacy observation history was not recorded completely.");
+  }
 
   applyAction(): Promise<void> { return unreachableAction(); }
   rejectAction(): Promise<void> { return unreachableAction(); }
@@ -1176,7 +1445,7 @@ class SlackWorkspaceSessionImpl extends RpcTarget implements SlackWorkspaceSessi
 
   async getInfo(): Promise<SlackWorkspaceInfo> {
     let info = await this.#ctx.api.getWorkspaceInfo();
-    await authorizeConversationObservation(this.#ctx, [], {
+    await observe(this.#ctx, "workspace", {
       title: "Read Slack workspace info",
       description: `Read metadata for the "${info.name}" workspace.`,
     });
@@ -1187,7 +1456,8 @@ class SlackWorkspaceSessionImpl extends RpcTarget implements SlackWorkspaceSessi
       types: SlackConversationTypeFilter[], title: string): Cursor<SlackConversationEntry> {
     return new SlackCursor<SlackConversationEntry>(this.#ctx, async (ctx, cursor) => {
       let page = await ctx.api.listUserConversations(types, cursor, CONVERSATION_PAGE_SIZE);
-      await authorizeConversationObservation(ctx, page.items.map(info => info.id), {
+      // A page naming no conversation still discloses something about the workspace.
+      await observe(ctx, page.items.length > 0 ? page.items.map(info => info.id) : "workspace", {
         title: `${title} (${page.items.length})`,
         description: page.items.length > 0
             ? `Listed conversations:\n${page.items.map(info =>
@@ -1210,7 +1480,7 @@ class SlackWorkspaceSessionImpl extends RpcTarget implements SlackWorkspaceSessi
   async listUsers(): Promise<Cursor<SlackUser>> {
     return new SlackCursor<SlackUser>(this.#ctx, async (ctx, cursor) => {
       let page = await ctx.api.listUsers(cursor, USER_PAGE_SIZE);
-      await authorizeConversationObservation(ctx, [], {
+      await observe(ctx, "workspace", {
         title: `List Slack members (${page.items.length})`,
         description: `Read a page of ${page.items.length} workspace members.`,
       });
@@ -1219,8 +1489,8 @@ class SlackWorkspaceSessionImpl extends RpcTarget implements SlackWorkspaceSessi
   }
 
   async getUser(userId: string): Promise<SlackUser> {
-    let user = await this.#ctx.api.getUser(userId);
-    await authorizeConversationObservation(this.#ctx, [], {
+    let user = await this.#ctx.api.getWorkspaceUser(userId);
+    await observe(this.#ctx, "workspace", {
       title: `Read Slack user ${user.username}`,
       description: `Read profile for user ${user.username} (${user.id}).`,
     });
@@ -1229,7 +1499,7 @@ class SlackWorkspaceSessionImpl extends RpcTarget implements SlackWorkspaceSessi
 
   async getConversation(conversationId: string): Promise<SlackConversation> {
     let info = await this.#ctx.api.getConversationInfo(conversationId);
-    await authorizeConversationObservation(this.#ctx, [info.id], {
+    await observe(this.#ctx, [info.id], {
       title: `Open Slack conversation ${info.name ? "#" + info.name : info.id}`,
       description: `Open ${conversationLabel(info)} for reading.`,
     });
@@ -1240,8 +1510,8 @@ class SlackWorkspaceSessionImpl extends RpcTarget implements SlackWorkspaceSessi
     validateSearchQuery(query);
     return new SlackCursor<SlackMessageEntry>(this.#ctx, async (ctx, cursor) => {
       let page = await ctx.api.searchMessages(query, cursor, SEARCH_PAGE_SIZE);
-      let channelIds = [...new Set(page.items.map(match => match.channelId))];
-      await authorizeConversationObservation(ctx, channelIds, {
+      let channelIds = page.items.map(match => match.channelId);
+      await observe(ctx, channelIds.length > 0 ? channelIds : "workspace", {
         title: `Search Slack (${page.items.length} results)`,
         description:
             `Search the workspace for messages.\n\nQuery: ${truncate(query)}\n\n` +
@@ -1270,7 +1540,7 @@ class SlackConversationImpl extends RpcTarget implements SlackConversation {
 
   async getInfo(): Promise<SlackConversationInfo> {
     let info = await this.#ctx.api.getConversationInfo(this.#conversationId);
-    await authorizeConversationObservation(this.#ctx, [this.#conversationId], {
+    await observe(this.#ctx, [this.#conversationId], {
       title: `Read Slack conversation info ${info.name ? "#" + info.name : info.id}`,
       description: `Read metadata for ${conversationLabel(info)}.`,
     });
@@ -1282,7 +1552,7 @@ class SlackConversationImpl extends RpcTarget implements SlackConversation {
     return new SlackCursor<SlackUser>(this.#ctx, async (ctx, cursor) => {
       let page = await ctx.api.listConversationMembers(conversationId, cursor, MEMBER_PAGE_SIZE);
       let users = await mapWithConcurrency(page.items, id => ctx.api.getUser(id));
-      await authorizeConversationObservation(ctx, [conversationId], {
+      await observe(ctx, [conversationId], {
         title: `List Slack conversation members (${users.length})`,
         description: `Read ${users.length} members of conversation ${conversationId}.`,
       });
@@ -1294,7 +1564,7 @@ class SlackConversationImpl extends RpcTarget implements SlackConversation {
     let conversationId = this.#conversationId;
     return new SlackCursor<SlackMessageEntry>(this.#ctx, async (ctx, cursor) => {
       let page = await ctx.api.listHistory(conversationId, cursor, HISTORY_PAGE_SIZE);
-      await authorizeConversationObservation(ctx, [conversationId], {
+      await observe(ctx, [conversationId], {
         title: `Read Slack messages (${page.items.length})`,
         description:
             `Read a page of ${page.items.length} messages from conversation ${conversationId}.`,
@@ -1319,7 +1589,7 @@ class SlackConversationImpl extends RpcTarget implements SlackConversation {
       let effectiveQuery = info.name ? `in:#${info.name} ${query}` : query;
       let page = await ctx.api.searchMessages(
           effectiveQuery, cursor, SEARCH_PAGE_SIZE, conversationId);
-      await authorizeConversationObservation(ctx, [conversationId], {
+      await observe(ctx, [conversationId], {
         title: `Search Slack conversation (${page.items.length} results)`,
         description:
             `Search within ${conversationLabel(info)}.\n\nQuery: ${truncate(query)}\n\n` +
@@ -1367,7 +1637,7 @@ class SlackThreadImpl extends RpcTarget implements SlackThread {
   async getRoot(): Promise<SlackMessage> {
     let { root } = await this.#resolveRoot();
     if (!root) throw new Error(`Thread ${this.#threadTs} not found.`);
-    await authorizeConversationObservation(this.#ctx, [this.#conversationId], {
+    await observe(this.#ctx, [this.#conversationId], {
       title: "Read Slack thread root",
       description: `Read the root message of a thread in conversation ${this.#conversationId}.`,
     });
@@ -1385,7 +1655,7 @@ class SlackThreadImpl extends RpcTarget implements SlackThread {
       cursor = result.nextCursor;
       if (!cursor || messages.length >= MAX_THREAD_REPLIES) break;
     }
-    await authorizeConversationObservation(this.#ctx, [this.#conversationId], {
+    await observe(this.#ctx, [this.#conversationId], {
       title: `Read Slack thread (${messages.length} messages)`,
       description:
           `Read a thread of ${messages.length} messages in conversation ${this.#conversationId}.`,

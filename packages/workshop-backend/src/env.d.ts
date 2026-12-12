@@ -9,6 +9,48 @@ declare global {
       // Deployment-wide admin usernames: a JSON binding, or the same array as a JSON string
       // (which is what a secret binding, can carry).
       ADMINS?: string[] | string;
+      // The super admins, in ADMINS's format: those of ADMINS who may approve a request to read a
+      // workspace's content without its owner (isSuperAdmin() in auth/config.ts). An environment
+      // variable, not an admin setting, so that a compromised admin session cannot promote
+      // itself. Unset, empty or malformed, there are none, and no such request can be approved.
+      SUPER_ADMINS?: string[] | string;
+
+      // The Models tab's admin settings a deployment has until an admin changes one: a JSON object
+      // of the AdminConfig fields ADMIN_CONFIG_SEED_FIELDS lists, or the same object as a JSON
+      // string (a secret's form). See effectiveAdminConfig() in admin-config.ts.
+      ADMIN_CONFIG_SEED?: object | string;
+
+      // Where this Workshop runs: "development" under `pnpm dev-server` (scripts/run-dev-server.ts),
+      // "test" in the integration harness. A deployment never sets it, and must not: an absent or
+      // any other value is a deployment. A local instance lifts the limit on what `cf-os api` may do
+      // (see the /api route in server.ts).
+      WORKSHOP_ENVIRONMENT?: "development" | "test";
+      // The bounds on admin access to workspaces and to users' accounts (see admin-access.ts, and
+      // docs/admin-access.md, which also says where each kind of deployment sets them). Admins
+      // choose an access level and an audit retention within them in the admin panel. They are
+      // environment variables so that a compromised admin session cannot widen them.
+      //
+      // The most an admin may let AdminApi.inspectWorkspace() and AdminApi.inspectUser() show:
+      // "off", "metadata" or "content", where "content" still needs a grant on the workspace and
+      // shows no more of a user's account than "metadata" does. "metadata" when unset or blank,
+      // and "off" for any value that is not a level.
+      ADMIN_WORKSPACE_ACCESS_MAX?: string;
+      // The fewest days the admin audit log keeps a record, whatever admins choose: a positive
+      // whole number. 90 when unset, blank or invalid.
+      ADMIN_AUDIT_RETENTION_MIN_DAYS?: string;
+      // Whether admins may change a workspace through AdminApi.writeWorkspace(): "on"
+      // enables it, and unset, blank, "off" or anything else leaves it off. An environment
+      // variable for the reason the two above are, and a bound of its own, which
+      // ADMIN_WORKSPACE_ACCESS_MAX does not limit.
+      ADMIN_WORKSPACE_WRITES?: string;
+      // Whether the deployment takes feedback reports (see docs/feedback-reports.md): "on" enables
+      // them, and unset, blank, "off" or anything else leaves them off. An environment variable,
+      // like ADMIN_WORKSPACE_WRITES, so that each deployment turns the feature on itself.
+      FEEDBACK_REPORTS?: string;
+      // The fewest days a feedback report is kept from its filing, whatever admins choose: a
+      // positive whole number. 90 when unset, blank or invalid. An environment variable for the
+      // same reason.
+      FEEDBACK_REPORT_RETENTION_MIN_DAYS?: string;
 
       // Workers AI binding (injected by generate-wrangler-prod / run-dev-server; not in base wrangler.jsonc).
       WORKERS_AI: Ai;
@@ -18,8 +60,8 @@ declare global {
       CF_AI_GATEWAY?: string;            // Gateway name (enables gateway mode)
       CF_AI_GATEWAY_PROVIDERS?: string;   // Comma-separated list: "anthropic,openai,google,cloudflare"
       CF_AI_GATEWAY_ACCOUNT_ID?: string;  // Gateway owner account ID (required with CF_AI_GATEWAY)
-      CF_AI_GATEWAY_API_TOKEN?: string;   // Run + Read token; optional when the binding transport
-                                          // applies (still required for google)
+      // Run + Read token; optional when the WORKERS_AI binding carries traffic.
+      CF_AI_GATEWAY_API_TOKEN?: string;
       CF_AI_GATEWAY_USE_BINDING?: string;
       // Note: outside gateway mode, Workers AI (provider "cloudflare") is BYOK like every other
       // provider -- the account ID and API token live in the user's model config, not in env.
@@ -28,6 +70,9 @@ declare global {
       BLUEPRINTS: KVNamespace;             // Workers KV for blueprint metadata lookup
       BLUEPRINT_CONTENT: R2Bucket;         // R2 bucket for blueprint code snapshots
 
+      // Feedback report storage.
+      FEEDBACK_IMAGES: R2Bucket;              // R2 bucket for the images of feedback reports
+
       // User avatar storage.
       AVATARS: KVNamespace;                // Workers KV for user avatar images
 
@@ -35,13 +80,24 @@ declare global {
       // discovers them generically by scanning env for the GATEKEEPER_ prefix (buildGatekeeperVendorMap)
       // and never references a specific gatekeeper by name, so naming one here would be wrong.
 
+      // Push delivery through the Cloudflare-operated notification service. The deploy service
+      // injects all four for installs it provisions; when any is missing, push is unavailable and
+      // notifications reach open browser tabs only. See docs/notifications.md.
+      NOTIFICATION_SERVICE_URL?: string;  // service origin
+      CFOS_INSTALL_ID?: string;           // this installation's central identity
+      CFOS_INSTALL_KEY_ID?: string;       // active signing-key generation
+      CFOS_INSTALL_PRIVATE_KEY?: string;  // secret: base64 PKCS#8 P-256 key that signs requests
+      // Browser push alone needs this VAPID key, which browsers subscribe with; without it the
+      // profile page offers no browser notifications, and native push is unaffected.
+      NOTIFICATION_WEB_PUSH_PUBLIC_KEY?: string;
+
       // Optional product analytics stream. Deployments can bind this to a
       // structured Cloudflare Pipelines stream; local/dev configs omit it and analytics no-op.
       PRODUCT_ANALYTICS?: import("cloudflare:pipelines").Pipeline<ProductAnalyticsRecord>;
 
       // Optional browser error pipeline. Both bindings must be present before reports dispatch.
       FRONTEND_ERROR_REPORTER?: Service<
-        import("@gadgets/backend-utils/error-reporting").ErrorReporter
+        import("@gadgets/observability/error-reporting").ErrorReporter
       >;
       FRONTEND_ERROR_RATE_LIMITER?: RateLimit;
 
@@ -58,7 +114,7 @@ declare global {
 
       // Cloudflare Access configuration. When CF_ACCESS_AUD is set, the deployment authenticates via
       // Cloudflare Access (SSO). (Also referenced via a local Env extension in server.ts.)
-      CF_ACCESS_AUD?: string;   // audience
+      CF_ACCESS_AUD?: string;   // audience; a comma-separated list accepts tokens for any of them
       CF_ACCESS_ISS?: string;   // team URL, e.g. https://<team>.cloudflareaccess.com
 
       // Comma-separated allowlist of gatekeeper vendor ids permitted to drive sign-in (e.g.
@@ -76,6 +132,11 @@ declare global {
 
       // Public base URL of the deployment.
       PUBLIC_BASE_URL?: string;
+
+      // What the service that installed this deployment wrote on its last upload of this Worker: a
+      // JSON binding of the release, its version tag and its update links. Typed `unknown` because
+      // deployServiceInstall() (deployment-updates.ts) is its only reader, and shape-checks it.
+      CLOUDFLARE_OS_DEPLOYMENT?: unknown;
 
       // Daily free-tier LLM-call limit (per user). Defaults to DEFAULT_DAILY_LLM_CALL_LIMIT.
       DAILY_LLM_CALL_LIMIT?: string;

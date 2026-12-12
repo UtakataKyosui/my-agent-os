@@ -1,10 +1,10 @@
-import { StrictMode, useState, useEffect } from 'react'
+import { StrictMode, useCallback, useState, useEffect } from 'react'
 import { createRoot } from 'react-dom/client'
 import { RouterProvider } from '@tanstack/react-router'
 import { RpcPromise, RpcStub, newWebSocketRpcSession } from 'capnweb'
 import { PublicApi, ServerConfig } from '@gadgets/workshop-shared/api'
 import { RpcContext } from './RpcContext'
-import { ServerConfigContext, ServerConfigErrorContext } from './ServerConfigContext'
+import { ServerConfigContext, ServerConfigErrorContext, ServerConfigRefreshContext } from './ServerConfigContext'
 import { ThemeProvider } from './ThemeContext'
 import { createRouter } from './router'
 import AnnouncementBanner from './components/AnnouncementBanner'
@@ -13,6 +13,8 @@ import './styles.css'
 import FrontendErrorBoundary from './FrontendErrorBoundary'
 import { installWorkshopErrorReporting, reportIssue } from './errorReporting'
 import { applySiteFavicon, cacheBustSiteLogoUrl } from './siteLogoUtils'
+import { getBackendHost } from './connectHandoff';
+import { useStaleBackendReconnect } from './features/stale-session/useStaleBackendReconnect'
 
 // ---------------------------------------------------------------------------
 // Dev auto-login: if VITE_DEV_AUTO_LOGIN=true, automatically create/login
@@ -81,15 +83,6 @@ const withTimeout = <T,>(promise: Promise<T>, ms: number): Promise<T> => {
   });
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 };
-
-function getBackendHost(): string {
-  // Only the Vite dev server is hosted separately from the backend. Built assets are served from
-  // the same origin in both production and run-local mode.
-  if (import.meta.env.DEV) {
-    return import.meta.env.VITE_BACKEND_HOST?.trim() || 'localhost:8787';
-  }
-  return window.location.host;
-}
 
 function startConnection(): RpcStub<PublicApi> {
   lastConnectTime = Date.now();
@@ -178,6 +171,12 @@ document.addEventListener('visibilitychange', () => {
 });
 window.addEventListener('online', () => void probeOnWake());
 
+// Drops a connection that is up, so that handleBroken replaces it as if it had broken: for a
+// socket still talking to a backend that a deploy replaced (see useStaleBackendReconnect).
+function reconnectNow() {
+  if (!isConnectionLost) disposeQuietly(currentStub);
+}
+
 // Current stub. handleBroken() will replace this on disconnect.
 installWorkshopErrorReporting()
 let currentStub = startConnection();
@@ -192,6 +191,10 @@ function AppWithConnection() {
   });
   const [serverConfig, setServerConfig] = useState<ServerConfig | null>(null);
   const [serverConfigError, setServerConfigError] = useState(false);
+  // The backend version, kept with the connection that reported it: `serverConfig` still holds the
+  // previous connection's until the new one answers.
+  const [socketVersion, setSocketVersion] =
+    useState<{ stub: RpcStub<PublicApi>; version: string | undefined } | null>(null);
 
   useEffect(() => {
     const viewport = window.visualViewport;
@@ -222,8 +225,12 @@ function AppWithConnection() {
     return () => { subscribers.delete(cb); };
   }, []);
 
+  // Bumped by a view that needs a setting an admin may since have changed (useRefreshServerConfig).
+  const [serverConfigRequest, setServerConfigRequest] = useState(0);
+  const refreshServerConfig = useCallback(() => setServerConfigRequest((request) => request + 1), []);
+
   // Fetch deployment config once the (re)connected stub is available. Re-fetch on reconnect so a
-  // server restart with changed config is picked up.
+  // server restart with changed config is picked up, and whenever a view asks.
   useEffect(() => {
     let cancelled = false;
     setServerConfigError(false);
@@ -234,11 +241,12 @@ function AppWithConnection() {
             ...cfg,
             siteLogo: { url: cacheBustSiteLogoUrl(cfg.siteLogo.url) },
           } : cfg);
+          setSocketVersion({ stub: rpcState.stub, version: cfg.backendVersion });
         }
       })
       .catch(() => { if (!cancelled) setServerConfigError(true); });
     return () => { cancelled = true; };
-  }, [rpcState.stub]);
+  }, [rpcState.stub, serverConfigRequest]);
 
   // Apply the deployment's admin-chosen accent color (overrides brand CSS vars at runtime).
   useEffect(() => {
@@ -249,17 +257,22 @@ function AppWithConnection() {
     return applySiteFavicon(serverConfig?.siteLogo?.url);
   }, [serverConfig]);
 
+  useStaleBackendReconnect(
+      socketVersion?.stub === rpcState.stub ? socketVersion.version : undefined, reconnectNow);
+
   return (
     <ThemeProvider>
       <RpcContext.Provider value={rpcState}>
         <ServerConfigErrorContext.Provider value={serverConfigError}>
           <ServerConfigContext.Provider value={serverConfig}>
+          <ServerConfigRefreshContext.Provider value={refreshServerConfig}>
             <div className="app-viewport flex min-w-0 flex-col overflow-hidden">
               <AnnouncementBanner />
               <div className="h-full min-h-0 flex-1">
                 <RouterProvider router={router} />
               </div>
             </div>
+          </ServerConfigRefreshContext.Provider>
           </ServerConfigContext.Provider>
         </ServerConfigErrorContext.Provider>
       </RpcContext.Provider>

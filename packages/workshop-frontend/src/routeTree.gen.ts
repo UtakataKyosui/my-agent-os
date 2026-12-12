@@ -14,16 +14,19 @@ import { Route as AdminRouteImport } from './routes/admin'
 import { Route as BlueprintsRouteImport } from './routes/blueprints'
 import { Route as ContextRouteImport } from './routes/context'
 import { Route as ExploreRouteImport } from './routes/explore'
+import { Route as FeedbackRouteImport } from './routes/feedback'
 import { Route as GatekeepersRouteImport } from './routes/gatekeepers'
 import { Route as OutputsRouteImport } from './routes/outputs'
 import { Route as ProfileRouteImport } from './routes/profile'
 import { Route as ProvidersRouteImport } from './routes/providers'
 import { Route as SignupRouteImport } from './routes/signup'
+import { Route as UnreadRouteImport } from './routes/unread'
 import { Route as WorkspacesRouteImport } from './routes/workspaces'
 import { Route as BlueprintIdRouteImport } from './routes/blueprint.$id'
+import { Route as ConnectHandoffRouteImport } from './routes/connect.handoff'
 import { Route as GadgetIdRouteImport } from './routes/gadget.$id'
-import { Route as GatekeepersAppIdRouteImport } from './routes/gatekeepers_.$appId'
 import { Route as WorkspaceIdRouteImport } from './routes/workspace.$id'
+import { Route as GatekeepersAppIdSplatRouteImport } from './routes/gatekeepers_.$appId.$'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -48,6 +51,11 @@ const ContextRoute = ContextRouteImport.update({
 const ExploreRoute = ExploreRouteImport.update({
   id: '/explore',
   path: '/explore',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const FeedbackRoute = FeedbackRouteImport.update({
+  id: '/feedback',
+  path: '/feedback',
   getParentRoute: () => rootRouteImport,
 } as any)
 const GatekeepersRoute = GatekeepersRouteImport.update({
@@ -75,6 +83,11 @@ const SignupRoute = SignupRouteImport.update({
   path: '/signup',
   getParentRoute: () => rootRouteImport,
 } as any)
+const UnreadRoute = UnreadRouteImport.update({
+  id: '/unread',
+  path: '/unread',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const WorkspacesRoute = WorkspacesRouteImport.update({
   id: '/workspaces',
   path: '/workspaces',
@@ -85,19 +98,24 @@ const BlueprintIdRoute = BlueprintIdRouteImport.update({
   path: '/blueprint/$id',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ConnectHandoffRoute = ConnectHandoffRouteImport.update({
+  id: '/connect/handoff',
+  path: '/connect/handoff',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const GadgetIdRoute = GadgetIdRouteImport.update({
   id: '/gadget/$id',
   path: '/gadget/$id',
   getParentRoute: () => rootRouteImport,
 } as any)
-const GatekeepersAppIdRoute = GatekeepersAppIdRouteImport.update({
-  id: '/gatekeepers_/$appId',
-  path: '/gatekeepers/$appId',
-  getParentRoute: () => rootRouteImport,
-} as any)
 const WorkspaceIdRoute = WorkspaceIdRouteImport.update({
   id: '/workspace/$id',
   path: '/workspace/$id',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const GatekeepersAppIdSplatRoute = GatekeepersAppIdSplatRouteImport.update({
+  id: '/gatekeepers_/$appId/$',
+  path: '/gatekeepers/$appId/$',
   getParentRoute: () => rootRouteImport,
 } as any)
 
@@ -107,16 +125,19 @@ export interface FileRoutesByFullPath {
   '/blueprints': typeof BlueprintsRoute
   '/context': typeof ContextRoute
   '/explore': typeof ExploreRoute
+  '/feedback': typeof FeedbackRoute
   '/gatekeepers': typeof GatekeepersRoute
   '/outputs': typeof OutputsRoute
   '/profile': typeof ProfileRoute
   '/providers': typeof ProvidersRoute
   '/signup': typeof SignupRoute
+  '/unread': typeof UnreadRoute
   '/workspaces': typeof WorkspacesRoute
   '/blueprint/$id': typeof BlueprintIdRoute
+  '/connect/handoff': typeof ConnectHandoffRoute
   '/gadget/$id': typeof GadgetIdRoute
-  '/gatekeepers/$appId': typeof GatekeepersAppIdRoute
   '/workspace/$id': typeof WorkspaceIdRoute
+  '/gatekeepers/$appId/$': typeof GatekeepersAppIdSplatRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
@@ -124,16 +145,19 @@ export interface FileRoutesByTo {
   '/blueprints': typeof BlueprintsRoute
   '/context': typeof ContextRoute
   '/explore': typeof ExploreRoute
+  '/feedback': typeof FeedbackRoute
   '/gatekeepers': typeof GatekeepersRoute
   '/outputs': typeof OutputsRoute
   '/profile': typeof ProfileRoute
   '/providers': typeof ProvidersRoute
   '/signup': typeof SignupRoute
+  '/unread': typeof UnreadRoute
   '/workspaces': typeof WorkspacesRoute
   '/blueprint/$id': typeof BlueprintIdRoute
+  '/connect/handoff': typeof ConnectHandoffRoute
   '/gadget/$id': typeof GadgetIdRoute
-  '/gatekeepers/$appId': typeof GatekeepersAppIdRoute
   '/workspace/$id': typeof WorkspaceIdRoute
+  '/gatekeepers/$appId/$': typeof GatekeepersAppIdSplatRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -142,16 +166,19 @@ export interface FileRoutesById {
   '/blueprints': typeof BlueprintsRoute
   '/context': typeof ContextRoute
   '/explore': typeof ExploreRoute
+  '/feedback': typeof FeedbackRoute
   '/gatekeepers': typeof GatekeepersRoute
   '/outputs': typeof OutputsRoute
   '/profile': typeof ProfileRoute
   '/providers': typeof ProvidersRoute
   '/signup': typeof SignupRoute
+  '/unread': typeof UnreadRoute
   '/workspaces': typeof WorkspacesRoute
   '/blueprint/$id': typeof BlueprintIdRoute
+  '/connect/handoff': typeof ConnectHandoffRoute
   '/gadget/$id': typeof GadgetIdRoute
-  '/gatekeepers_/$appId': typeof GatekeepersAppIdRoute
   '/workspace/$id': typeof WorkspaceIdRoute
+  '/gatekeepers_/$appId/$': typeof GatekeepersAppIdSplatRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -161,16 +188,19 @@ export interface FileRouteTypes {
     | '/blueprints'
     | '/context'
     | '/explore'
+    | '/feedback'
     | '/gatekeepers'
     | '/outputs'
     | '/profile'
     | '/providers'
     | '/signup'
+    | '/unread'
     | '/workspaces'
     | '/blueprint/$id'
+    | '/connect/handoff'
     | '/gadget/$id'
-    | '/gatekeepers/$appId'
     | '/workspace/$id'
+    | '/gatekeepers/$appId/$'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
@@ -178,16 +208,19 @@ export interface FileRouteTypes {
     | '/blueprints'
     | '/context'
     | '/explore'
+    | '/feedback'
     | '/gatekeepers'
     | '/outputs'
     | '/profile'
     | '/providers'
     | '/signup'
+    | '/unread'
     | '/workspaces'
     | '/blueprint/$id'
+    | '/connect/handoff'
     | '/gadget/$id'
-    | '/gatekeepers/$appId'
     | '/workspace/$id'
+    | '/gatekeepers/$appId/$'
   id:
     | '__root__'
     | '/'
@@ -195,16 +228,19 @@ export interface FileRouteTypes {
     | '/blueprints'
     | '/context'
     | '/explore'
+    | '/feedback'
     | '/gatekeepers'
     | '/outputs'
     | '/profile'
     | '/providers'
     | '/signup'
+    | '/unread'
     | '/workspaces'
     | '/blueprint/$id'
+    | '/connect/handoff'
     | '/gadget/$id'
-    | '/gatekeepers_/$appId'
     | '/workspace/$id'
+    | '/gatekeepers_/$appId/$'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -213,16 +249,19 @@ export interface RootRouteChildren {
   BlueprintsRoute: typeof BlueprintsRoute
   ContextRoute: typeof ContextRoute
   ExploreRoute: typeof ExploreRoute
+  FeedbackRoute: typeof FeedbackRoute
   GatekeepersRoute: typeof GatekeepersRoute
   OutputsRoute: typeof OutputsRoute
   ProfileRoute: typeof ProfileRoute
   ProvidersRoute: typeof ProvidersRoute
   SignupRoute: typeof SignupRoute
+  UnreadRoute: typeof UnreadRoute
   WorkspacesRoute: typeof WorkspacesRoute
   BlueprintIdRoute: typeof BlueprintIdRoute
+  ConnectHandoffRoute: typeof ConnectHandoffRoute
   GadgetIdRoute: typeof GadgetIdRoute
-  GatekeepersAppIdRoute: typeof GatekeepersAppIdRoute
   WorkspaceIdRoute: typeof WorkspaceIdRoute
+  GatekeepersAppIdSplatRoute: typeof GatekeepersAppIdSplatRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -262,6 +301,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ExploreRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/feedback': {
+      id: '/feedback'
+      path: '/feedback'
+      fullPath: '/feedback'
+      preLoaderRoute: typeof FeedbackRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/gatekeepers': {
       id: '/gatekeepers'
       path: '/gatekeepers'
@@ -297,6 +343,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SignupRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/unread': {
+      id: '/unread'
+      path: '/unread'
+      fullPath: '/unread'
+      preLoaderRoute: typeof UnreadRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/workspaces': {
       id: '/workspaces'
       path: '/workspaces'
@@ -311,6 +364,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof BlueprintIdRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/connect/handoff': {
+      id: '/connect/handoff'
+      path: '/connect/handoff'
+      fullPath: '/connect/handoff'
+      preLoaderRoute: typeof ConnectHandoffRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/gadget/$id': {
       id: '/gadget/$id'
       path: '/gadget/$id'
@@ -318,18 +378,18 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof GadgetIdRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/gatekeepers_/$appId': {
-      id: '/gatekeepers_/$appId'
-      path: '/gatekeepers/$appId'
-      fullPath: '/gatekeepers/$appId'
-      preLoaderRoute: typeof GatekeepersAppIdRouteImport
-      parentRoute: typeof rootRouteImport
-    }
     '/workspace/$id': {
       id: '/workspace/$id'
       path: '/workspace/$id'
       fullPath: '/workspace/$id'
       preLoaderRoute: typeof WorkspaceIdRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/gatekeepers_/$appId/$': {
+      id: '/gatekeepers_/$appId/$'
+      path: '/gatekeepers/$appId/$'
+      fullPath: '/gatekeepers/$appId/$'
+      preLoaderRoute: typeof GatekeepersAppIdSplatRouteImport
       parentRoute: typeof rootRouteImport
     }
   }
@@ -341,16 +401,19 @@ const rootRouteChildren: RootRouteChildren = {
   BlueprintsRoute: BlueprintsRoute,
   ContextRoute: ContextRoute,
   ExploreRoute: ExploreRoute,
+  FeedbackRoute: FeedbackRoute,
   GatekeepersRoute: GatekeepersRoute,
   OutputsRoute: OutputsRoute,
   ProfileRoute: ProfileRoute,
   ProvidersRoute: ProvidersRoute,
   SignupRoute: SignupRoute,
+  UnreadRoute: UnreadRoute,
   WorkspacesRoute: WorkspacesRoute,
   BlueprintIdRoute: BlueprintIdRoute,
+  ConnectHandoffRoute: ConnectHandoffRoute,
   GadgetIdRoute: GadgetIdRoute,
-  GatekeepersAppIdRoute: GatekeepersAppIdRoute,
   WorkspaceIdRoute: WorkspaceIdRoute,
+  GatekeepersAppIdSplatRoute: GatekeepersAppIdSplatRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

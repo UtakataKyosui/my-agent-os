@@ -5,14 +5,17 @@ import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { describe, expect, it, vi } from 'vitest'
 import { deserialize, serialize } from 'capnweb'
-import { AUTH_ERROR_CODES, createAuthError } from '@gadgets/workshop-shared/api'
+import {
+  AUTH_ERROR_CODES, createAuthError, createGatekeeperError, GATEKEEPER_ERROR_CODES,
+} from '@gadgets/workshop-shared/api'
 
 vi.mock('./errorReporting', () => ({ reportIssue: vi.fn<(site: string, err: unknown, options?: object) => void>() }))
 
 import { reportIssue } from './errorReporting'
 import {
   classifyRpcError, getDurableObjectId, isDurableObjectResetError, isOverloadedError,
-  CONNECTION_MESSAGES, isTransientRpcError, logRpcFailure, reportDoResetError,
+  CONNECTION_MESSAGES, isCuredByReplacementSession, isTransientRpcError, logRpcFailure,
+  reportDoResetError, rpcFailureDescription,
 } from './rpcErrors'
 
 const rpcError = (message: string, props?: object) => Object.assign(new Error(message), props)
@@ -88,6 +91,18 @@ describe('isTransientRpcError', () => {
   })
 })
 
+describe('isCuredByReplacementSession', () => {
+  it('holds for the restart refusal and the browser losing its session', () => {
+    expect(isCuredByReplacementSession(createGatekeeperError(GATEKEEPER_ERROR_CODES.pendingRestart))).toBe(true)
+    expect(isCuredByReplacementSession(rpcError('Peer closed WebSocket: 3000 RPC session was shut down by disposing the main stub'))).toBe(true)
+  })
+
+  it('does not hold for a flagged reset, which a healthy session can carry from downstream', () => {
+    expect(isCuredByReplacementSession(rpcError('reset', { durableObjectReset: true }))).toBe(false)
+    expect(isCuredByReplacementSession(rpcError('The vendor refused'))).toBe(false)
+  })
+})
+
 describe('flag accessors', () => {
   it('reads reset, overload, and DO id from the enriched error', () => {
     const err = storageTimeoutReset()
@@ -127,6 +142,26 @@ describe('logRpcFailure', () => {
       debug.mockRestore()
       error.mockRestore()
     }
+  })
+})
+
+describe('rpcFailureDescription', () => {
+  it("gives the server's message for a refusal", () => {
+    const refusal = 'The "Kimi K3" model is disabled on this deployment by an administrator.'
+    expect(rpcFailureDescription(new Error(refusal))).toBe(refusal)
+  })
+
+  it('gives nothing for a throw that carries no message', () => {
+    expect(rpcFailureDescription(new Error(''))).toBeUndefined()
+    expect(rpcFailureDescription('boom')).toBeUndefined()
+    expect(rpcFailureDescription({ message: 'not an Error' })).toBeUndefined()
+    expect(rpcFailureDescription(undefined)).toBeUndefined()
+  })
+
+  it('keeps transport and runtime strings away from the user', () => {
+    expect(rpcFailureDescription(storageTimeoutReset())).toBeUndefined()
+    expect(rpcFailureDescription(new Error('Peer closed WebSocket: 1006 '))).toBeUndefined()
+    expect(rpcFailureDescription(rpcError('internal error', { retryable: true }))).toBeUndefined()
   })
 })
 

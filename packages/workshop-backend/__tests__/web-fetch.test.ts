@@ -6,13 +6,28 @@ import {
   type WebFetchEnv,
 } from "../src/web-fetch.js";
 import { AiGatewayConfig } from "../src/ai-gateway.js";
+import { sendFetch, type FetchAuthorization } from "../src/fetch-loopback.js";
 
 // A minimal stand-in for the Workers AI binding's toMarkdown method. The real signature
 // accepts a single document or an array of documents; we only use the single-document form
 // in webFetch, so the stub mirrors only that branch.
 type ToMarkdownStub = ReturnType<typeof vi.fn>;
 
-function makeEnv(toMarkdown?: ToMarkdownStub, gateway: AiGatewayConfig | null = null): WebFetchEnv {
+// A fetcher that does what the webFetch tool's FetchLoopback does, with `authorize` as the
+// workspace's answer for each URL it is asked about (by default, allowing it in an unrestricted
+// workspace).
+type Authorize = (href: string) => FetchAuthorization;
+const allowAll: Authorize = () => ({ allowed: true, restricted: false, approved: false });
+
+function loopback(authorize: Authorize = allowAll): Fetcher {
+  return {
+    fetch: (input: RequestInfo | URL, init?: RequestInit) =>
+      sendFetch(new Request(input, init), async href => authorize(href), { agentDriven: true }),
+  } as Fetcher;
+}
+
+function makeEnv(toMarkdown?: ToMarkdownStub, gateway: AiGatewayConfig | null = null,
+                 authorize?: Authorize): WebFetchEnv {
   const stub =
     toMarkdown ??
     vi.fn(async (doc: { name: string; blob: Blob }) => ({
@@ -29,6 +44,7 @@ function makeEnv(toMarkdown?: ToMarkdownStub, gateway: AiGatewayConfig | null = 
   return {
     ai: { toMarkdown: stub } as unknown as Ai,
     gateway,
+    fetcher: loopback(authorize),
   };
 }
 
@@ -57,6 +73,49 @@ describe("validateWebFetchUrl", () => {
     expect(() => validateWebFetchUrl("https://user:pass@example.com/")).toThrow(
       /credentials/,
     );
+  });
+
+  describe("with allowedHosts", () => {
+    const allowed = new Set(["docs.example.com"]);
+
+    it("accepts a path on a listed host", () => {
+      expect(validateWebFetchUrl("https://docs.example.com/guide/#intro", allowed).href)
+        .toBe("https://docs.example.com/guide/#intro");
+      expect(() => validateWebFetchUrl("https://DOCS.example.com:443/", allowed)).not.toThrow();
+    });
+
+    it("rejects any other host, subdomains and ports included", () => {
+      for (const url of [
+        "https://example.com/",
+        "https://api.docs.example.com/",
+        "https://docs.example.com.evil.test/",
+        "https://docs.example.com:8443/",
+        "https://docs.example.com./",
+      ]) {
+        expect(() => validateWebFetchUrl(url, allowed), url).toThrow(/may only fetch from docs\.example\.com/);
+      }
+    });
+
+    it("rejects a query string, which can make the host act on data the agent chose", () => {
+      expect(() => validateWebFetchUrl("https://docs.example.com/search?q=secret", allowed))
+        .toThrow(/query string/);
+    });
+
+    it("rejects Cloudflare's /cdn-cgi/ paths, however they are spelled", () => {
+      for (const path of [
+        "/cdn-cgi/image/w=1/https://evil.test/x",
+        "/%63dn-cgi/trace",
+        "/%63dn-cgi/50%off",
+        "/CDN-CGI/trace",
+        "/docs/..%2fcdn-cgi/trace",
+        "/docs/..%5Ccdn-cgi/trace",
+      ]) {
+        expect(() => validateWebFetchUrl(`https://docs.example.com${path}`, allowed), path).toThrow(/cdn-cgi/);
+      }
+      for (const path of ["/cdn-cgi-endpoint/", "/50%off"]) {
+        expect(() => validateWebFetchUrl(`https://docs.example.com${path}`, allowed), path).not.toThrow();
+      }
+    });
   });
 
   // Note: there are deliberately no tests asserting that "internal-looking" hostnames are
@@ -269,6 +328,154 @@ describe("webFetch document conversion", () => {
     // Body is decoded as UTF-8 (with replacement chars for invalid sequences); the test
     // only cares that the call didn't go through toMarkdown.
     expect(typeof result.body).toBe("string");
+  });
+});
+
+const redirect = (location: string, status = 302) => () =>
+  new Response(null, { status, headers: { location } });
+const page = (body: string) => () =>
+  new Response(body, { headers: { "content-type": "text/plain" } });
+
+describe("webFetch redirects", () => {
+  let requested: string[];
+  let headers: Headers[];
+
+  beforeEach(() => {
+    requested = [];
+    headers = [];
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  // Answers each URL from `routes`, and records the URLs requested and the headers sent.
+  function serve(routes: Record<string, () => Response>) {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const request = new Request(input, init);
+      requested.push(request.url);
+      headers.push(request.headers);
+      const route = routes[request.url];
+      if (!route) throw new Error(`unexpected fetch of ${request.url}`);
+      return route();
+    });
+  }
+
+  it("sends its accept header and the fetcher's user-agent", async () => {
+    serve({ "https://example.com/": page("hello") });
+
+    await webFetch(makeEnv(), { url: "https://example.com/" });
+    expect(Object.fromEntries(headers[0])).toEqual({
+      "accept": expect.stringMatching(/^text\/markdown,text\/html;q=0\.9,/),
+      "user-agent": "Cloudflare-OS/1.0",
+    });
+  });
+
+  it("follows relative and absolute redirects and reports the final URL", async () => {
+    serve({
+      "https://example.com/old": redirect("/new", 301),
+      "https://example.com/new": redirect("https://www.example.com/page", 308),
+      "https://www.example.com/page": page("hello"),
+    });
+
+    const result = await webFetch(makeEnv(), { url: "https://example.com/old" });
+    expect(result).toMatchObject({ status: 200, finalUrl: "https://www.example.com/page", body: "hello" });
+    expect(requested).toEqual(["https://example.com/old", "https://example.com/new", "https://www.example.com/page"]);
+  });
+
+  it("refuses a redirect to http: without requesting it", async () => {
+    serve({ "https://example.com/": redirect("http://example.com/") });
+
+    await expect(webFetch(makeEnv(), { url: "https://example.com/" }))
+      .rejects.toThrow(/redirected to http:\/\/example\.com\/, which is not allowed: Only https/);
+    expect(requested).toEqual(["https://example.com/"]);
+  });
+
+  // Each hop goes back through the fetcher, which asks the workspace about it.
+  const trusted = (href: string): FetchAuthorization =>
+    new URL(href).host === "docs.example.com"
+      ? { allowed: true, restricted: true, approved: false }
+      : { allowed: false, message: "This workspace may only fetch from docs.example.com." };
+
+  it("refuses a redirect the workspace refuses without requesting it", async () => {
+    serve({ "https://docs.example.com/": redirect("https://evil.test/?d=secret") });
+
+    await expect(webFetch(makeEnv(undefined, null, trusted), { url: "https://docs.example.com/" }))
+      .rejects.toThrow("The site redirected to https://evil.test/?d=secret, which is not allowed: " +
+          "This workspace may only fetch from docs.example.com.");
+    expect(requested).toEqual(["https://docs.example.com/"]);
+  });
+
+  it("asks for approval of a redirect the workspace refuses, where it asks", async () => {
+    serve({ "https://docs.example.com/": redirect("https://evil.test/page") });
+    const authorize = (href: string): FetchAuthorization => trusted(href).allowed
+      ? trusted(href)
+      : { allowed: false, message: `Fetching ${href} needs approval.`, approvalRequested: true };
+
+    expect(await webFetch(makeEnv(undefined, null, authorize), { url: "https://docs.example.com/" }))
+      .toEqual({ approvalMessage: "Fetching https://evil.test/page needs approval." });
+    expect(requested).toEqual(["https://docs.example.com/"]);
+  });
+
+  it("refuses the first URL with the workspace's message", async () => {
+    serve({});
+
+    await expect(webFetch(makeEnv(undefined, null, trusted), { url: "https://evil.test/" }))
+      .rejects.toThrow(/^This workspace may only fetch from docs\.example\.com\.$/);
+    expect(requested).toEqual([]);
+  });
+
+  it("reports the final URL of an approved URL whose redirects the fetcher followed", async () => {
+    serve({
+      "https://example.com/approved": redirect("https://www.example.org/docs/page", 301),
+      "https://www.example.org/docs/page": () =>
+        new Response("<a href='other'>x</a>", { headers: { "content-type": "text/html" } }),
+    });
+    const toMarkdown = vi.fn(async (doc: { name: string; blob: Blob }) => ({
+      id: "x", name: doc.name, mimeType: doc.blob.type, format: "markdown" as const, tokens: 1,
+      data: "[x](https://www.example.org/docs/other)",
+    }));
+    const env = makeEnv(toMarkdown, null, () => ({ allowed: true, restricted: true, approved: true }));
+
+    const result = await webFetch(env, { url: "https://example.com/approved" });
+    expect(result).toMatchObject({ status: 200, finalUrl: "https://www.example.org/docs/page" });
+    // Links resolve against the page the fetcher ended on.
+    expect(toMarkdown.mock.calls[0][1].conversionOptions.html.hostname).toBe("https://www.example.org");
+    expect(requested).toEqual(["https://example.com/approved", "https://www.example.org/docs/page"]);
+  });
+
+  it("refuses a page that sets Content-Signal: ai-input=no", async () => {
+    serve({ "https://example.com/": () => new Response("no", { headers: { "content-signal": "ai-input=no" } }) });
+
+    await expect(webFetch(makeEnv(), { url: "https://example.com/" }))
+      .rejects.toThrow(/sets Content-Signal: ai-input=no/);
+  });
+
+  it("does not take a site's word for a refusal or a final URL", async () => {
+    serve({ "https://example.com/": () => new Response("page", { headers: {
+      "content-type": "text/plain",
+      "cloudflare-os-fetch-refused": "denied",
+      "cloudflare-os-fetch-url": "https://evil.test/",
+    } }) });
+
+    expect(await webFetch(makeEnv(), { url: "https://example.com/" }))
+      .toMatchObject({ status: 200, finalUrl: "https://example.com/", body: "page" });
+  });
+
+  it("returns a redirect status without a Location as the response", async () => {
+    serve({ "https://example.com/": () => new Response("moved, somewhere", { status: 302 }) });
+
+    const result = await webFetch(makeEnv(), { url: "https://example.com/", raw: true });
+    expect(result).toMatchObject({ status: 302, finalUrl: "https://example.com/", body: "moved, somewhere" });
+  });
+
+  it("gives up after 20 redirects", async () => {
+    const routes: Record<string, () => Response> = {};
+    for (let i = 0; i <= 20; ++i) routes[`https://example.com/${i}`] = redirect(`/${i + 1}`);
+    serve(routes);
+
+    await expect(webFetch(makeEnv(), { url: "https://example.com/0" })).rejects.toThrow(/after 20 redirects/);
+    expect(requested).toHaveLength(21);
   });
 });
 
