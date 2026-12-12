@@ -253,6 +253,9 @@ function failure(error: unknown): { error: string } {
   return { error: error instanceof Error ? error.message : String(error) };
 }
 class TestApprovalQueue extends RpcTarget implements ApprovalQueue {
+  // A test queue serves no job, so it permits every operation.
+  async checkJobOperation(): Promise<void> {}
+
   actionId?: number;
   action?: ActionDescription;
   actionDescription?: string;

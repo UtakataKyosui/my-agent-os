@@ -1701,6 +1701,34 @@ export interface SlashCommandProvider extends RpcTarget {
   ): Promise<SlashCommandResult>;
 }
 
+/** Whether a call only reads from the service behind a connection or changes something there. */
+export type JobAccess = "read" | "write";
+
+/**
+ * One call a gatekeeper is about to make for the agent, put to `ApprovalQueue.checkJobOperation()`
+ * before anything is sent to the service behind the connection.
+ */
+export type JobOperation = {
+  /** The name the service spells the tool or method with, which a job's grant may pin. */
+  tool: string;
+
+  /**
+   * What the call does, once the gatekeeper has resolved the tool. Absent in the check that runs
+   * before the tool is resolved, which cannot judge the access.
+   */
+  access?: JobAccess;
+
+  /** The call's arguments, which a job's resource rules are matched against. */
+  args: Record<string, unknown>;
+
+  /**
+   * Set for a look at what the service offers (its tool catalog) rather than a call: it reaches
+   * no target, so the job's tool pins and resource rules do not apply to it, only its connection
+   * and its state.
+   */
+  catalog?: true;
+};
+
 /**
  * Used by a gatekeeper to request an action that has side effects (is not read-only). Any such
  * action may be subject to human-in-the-loop approval and audit logging. Whether or not review is
@@ -1708,6 +1736,16 @@ export interface SlashCommandProvider extends RpcTarget {
  * called before applying them.
  */
 export interface ApprovalQueue extends ObservationAuthorizer {
+  /**
+   * Throws unless the job this session runs for (a chat started with `Overseer.startJob()`) may
+   * make `operation` through this connection right now. A session that serves no job passes. A
+   * gatekeeper that reaches a service on behalf of an agent calls this before it sends anything
+   * to the service: before resolving the tool, with `access` absent, and again once it knows the
+   * access, before the call or before staging an action. A refusal says why, for the agent and
+   * the user to read.
+   */
+  checkJobOperation(operation: JobOperation): Promise<void>;
+
   // TODO: Method to indicate that the gadget tried to perform an action that the gatekeeper itself
   //   hasn't been authorized to do (e.g. the user hasn't authorized the right OAuth scopes). The
   //   system should direct the user to the right UI to authorize the action.

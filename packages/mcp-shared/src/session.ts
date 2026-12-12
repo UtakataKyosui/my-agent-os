@@ -5,8 +5,9 @@
 // supplies. The base never touches the Durable Object, the account, or the endpoint's credentials.
 
 import { RpcTarget, type RpcStub } from "cloudflare:workers";
-import type { ActionDescription, ActionKind, ApprovalQueue, ObservationDescription }
-  from "@gadgets/workshop-shared/gatekeeper";
+import type {
+  ActionDescription, ActionKind, ApprovalQueue, JobOperation, ObservationDescription,
+} from "@gadgets/workshop-shared/gatekeeper";
 
 import {
   MAX_TOOL_NAME_CHARS,
@@ -132,6 +133,12 @@ export class McpSessionBase extends RpcTarget {
       : { ...description, subresources: [...subresources] });
   }
 
+  // Asks the Workshop whether the job this session runs for (if any) may do `operation`. Every
+  // path that reaches the endpoint calls this first, so a refused call sends nothing to it.
+  #checkJob(operation: JobOperation): Promise<void> {
+    return this.#queue.checkJobOperation(operation);
+  }
+
   [Symbol.dispose](): void {
     (this.#queue as RpcStub<ApprovalQueue> & { [Symbol.dispose](): void })[Symbol.dispose]();
   }
@@ -139,6 +146,7 @@ export class McpSessionBase extends RpcTarget {
   async listTools(
     options?: McpToolListOptions,
   ): Promise<McpToolInfo[] | McpToolSummary[]> {
+    await this.#checkJob({ tool: "listTools", args: {}, catalog: true });
     if (options === undefined) {
       const tools = await this.#host.tools();
       await this.#authorizeObservation({
@@ -207,8 +215,16 @@ export class McpSessionBase extends RpcTarget {
     }
 
     const host = this.#host;
+    // Before the tool is resolved, which may fetch the catalog from the endpoint, and again once
+    // it is known whether the call reads or changes something.
+    await this.#checkJob({ tool: name, args: toolArgs });
     const entry = await host.findTool(name);
     if (!entry) throw new Error(this.#noSuchToolMessage(name));
+    await this.#checkJob({
+      tool: name,
+      access: entry.mode === "read" ? "read" : "write",
+      args: toolArgs,
+    });
 
     const { title, description: text, fields, descriptionIsComplete } = describeCall({
       serverName: host.serverName,

@@ -17,6 +17,9 @@ export const TEST_CALENDAR_ID = "cal-1";
 export type CalendarCall = { actionId?: number; action?: ActionDescription; error?: string };
 
 class RecordingApprovalQueue extends RpcTarget implements ApprovalQueue {
+  // A test queue serves no job, so it permits every operation.
+  async checkJobOperation(): Promise<void> {}
+
   actionId?: number;
   action?: ActionDescription;
 

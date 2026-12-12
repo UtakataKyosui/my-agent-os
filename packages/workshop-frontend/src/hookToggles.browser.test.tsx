@@ -169,6 +169,7 @@ describe('in chat', () => {
       getChatHistory: async () => ({ messages: [] }),
       listChats: async () => [{ id: 1, title: 'Chat', started: new Date(), lastActive: new Date() }],
       listModels: async () => [],
+      getChatJob: async () => null,
       onRpcBroken: () => {},
       subscribeToChat: (next: typeof subscriber) => {
         subscriber = next

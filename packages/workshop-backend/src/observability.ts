@@ -30,6 +30,7 @@ export type WorkshopObservabilityFields = {
   gatekeeperId: number | string;
   handoffKind: "connect" | "restore";
   hookId: number;
+  jobId: string;
   logBytes: number;
   missCostUsd: number;
   modelId: string;

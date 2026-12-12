@@ -48,6 +48,7 @@ const renderChat = async (chat: AiChatMetadata, chats: NonNullable<ReturnType<ty
   Object.assign(server.overseer, {
     listChats: async () => [chat],
     listModels: async () => [],
+    getChatJob: async () => null,
     onRpcBroken: () => {},
     subscribeToChat: () => ({[Symbol.dispose]: () => {}}),
     setChatNotificationsEnabled: setNotifications,

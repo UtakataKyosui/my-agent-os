@@ -1,8 +1,12 @@
 import { expect, it } from "vitest";
 
+import type { JobOperation } from "@gadgets/workshop-shared/gatekeeper";
 import { McpSessionBase, type McpSessionHost, type StoredAction } from "../src/session.js";
 import { MAX_TOOL_NAME_CHARS } from "../src/client.js";
 import { classifyTool } from "../src/tools.js";
+
+// A queue for a session that serves no job, which permits every operation.
+const NO_JOB = { checkJobOperation: async () => {} };
 
 it("reports an execution failure distinctly from a rejected approval", async () => {
   const failed: StoredAction = {
@@ -20,7 +24,7 @@ it("reports an execution failure distinctly from a rejected approval", async () 
     scope: {},
     lookupAction: () => failed,
   } as unknown as McpSessionHost;
-  const session = new McpSessionBase(host, {} as never);
+  const session = new McpSessionBase(host, NO_JOB as never);
 
   await expect(session.getActionResult(1)).resolves.toEqual({
     status: "failed",
@@ -46,7 +50,7 @@ it("tells an agent to return a pending action so its approval can appear in chat
     discardStagedAction() {},
     actionKindFor: () => ({ tag: "jira:create", label: "Create issue" }),
   } as unknown as McpSessionHost;
-  const session = new McpSessionBase(host, { submitAction() {} } as never);
+  const session = new McpSessionBase(host, { ...NO_JOB, submitAction() {} } as never);
 
   const result = await session.callTool(entry.tool.name);
 
@@ -70,6 +74,7 @@ it("searches progressively discovered tools and records the catalog read", async
     searchTools: async () => [found],
   } as unknown as McpSessionHost;
   const queue = {
+    ...NO_JOB,
     authorizeObservation: (description: unknown) => { observations.push(description); },
   };
   const session = new McpSessionBase(host, queue as never);
@@ -102,6 +107,7 @@ it("calls a tool resolved beyond the initial generated catalog", async () => {
   } as unknown as McpSessionHost;
   const observations: { fields?: unknown[] }[] = [];
   const queue = {
+    ...NO_JOB,
     authorizeObservation: (description: { fields?: unknown[] }) => { observations.push(description); },
   };
   const session = new McpSessionBase(host, queue as never);
@@ -124,6 +130,7 @@ it("identifies the tool in a describe observation", async () => {
     findTool: async () => classifyTool({ name: "jira_search_issues" }, "byo"),
   } as unknown as McpSessionHost;
   const queue = {
+    ...NO_JOB,
     authorizeObservation: (description: { description: string }) => {
       observations.push(description);
     },
@@ -143,7 +150,7 @@ it("names the grant, not the server, when a scoped binding lacks the tool", asyn
     scope: { serverId: "jira" },
     findTool: async () => undefined,
   } as unknown as McpSessionHost;
-  const session = new McpSessionBase(host, { authorizeObservation() {} } as never);
+  const session = new McpSessionBase(host, { ...NO_JOB, authorizeObservation() {} } as never);
 
   await expect(session.listTools({ name: "gh_list_issues" })).resolves.toEqual([]);
   await expect(session.callTool("gh_list_issues"))
@@ -157,7 +164,7 @@ it("says the server has no such tool when the whole endpoint was granted", async
     scope: {},
     findTool: async () => undefined,
   } as unknown as McpSessionHost;
-  const session = new McpSessionBase(host, { authorizeObservation() {} } as never);
+  const session = new McpSessionBase(host, { ...NO_JOB, authorizeObservation() {} } as never);
 
   await expect(session.listTools({ name: "nope" })).resolves.toEqual([]);
 });
@@ -173,6 +180,7 @@ it("records what was searched, with the agent's text defused", async () => {
     searchTools: async () => [],
   } as unknown as McpSessionHost;
   const queue = {
+    ...NO_JOB,
     authorizeObservation: (d: { description: string }) => { observations.push(d); },
   };
   const session = new McpSessionBase(host, queue as never);
@@ -194,7 +202,7 @@ it("returns the same compact summary shape from a complete local catalog", async
       inputSchema: { type: "object" },
     }, "byo")],
   } as unknown as McpSessionHost;
-  const session = new McpSessionBase(host, { authorizeObservation() {} } as never);
+  const session = new McpSessionBase(host, { ...NO_JOB, authorizeObservation() {} } as never);
 
   const [summary] = await session.listTools({ search: "issues" });
 
@@ -211,7 +219,7 @@ it("refuses an empty or oversized query before calling the endpoint", async () =
     scope: {},
     searchTools,
   } as unknown as McpSessionHost;
-  const session = new McpSessionBase(host, { authorizeObservation() {} } as never);
+  const session = new McpSessionBase(host, { ...NO_JOB, authorizeObservation() {} } as never);
 
   await expect(session.listTools({ search: "   " })).rejects.toThrow(/non-empty query/);
   await expect(session.listTools({ search: " _ - " })).rejects.toThrow(/search terms/);
@@ -224,7 +232,7 @@ it("refuses an empty or oversized query before calling the endpoint", async () =
 
 it("refuses ambiguous progressive list options", async () => {
   const host = { serverName: "Jira", endpoint: "https://mcp.example.com", scope: {} } as unknown as McpSessionHost;
-  const session = new McpSessionBase(host, { authorizeObservation() {} } as never);
+  const session = new McpSessionBase(host, { ...NO_JOB, authorizeObservation() {} } as never);
 
   await expect(session.listTools({ name: "jira_search", search: "jira" } as never))
     .rejects.toThrow(/exactly one/);
@@ -240,7 +248,7 @@ it("treats optional selectors set to undefined as absent", async () => {
     searchTools: async () => [found],
     findTool: async () => found,
   } as unknown as McpSessionHost;
-  const session = new McpSessionBase(host, { authorizeObservation() {} } as never);
+  const session = new McpSessionBase(host, { ...NO_JOB, authorizeObservation() {} } as never);
 
   await expect(session.listTools({ search: "jira", name: undefined }))
     .resolves.toHaveLength(1);
@@ -256,7 +264,7 @@ it("refuses oversized tool names before consulting the host", async () => {
     scope: {},
     findTool: async () => { finds++; return undefined; },
   } as unknown as McpSessionHost;
-  const session = new McpSessionBase(host, { authorizeObservation() {} } as never);
+  const session = new McpSessionBase(host, { ...NO_JOB, authorizeObservation() {} } as never);
   const oversized = "x".repeat(MAX_TOOL_NAME_CHARS + 1);
 
   await expect(session.listTools({ name: oversized })).rejects.toThrow(/tool name.*at most/i);
@@ -303,7 +311,7 @@ it("reports the host's subresources on every disclosure, empty and stored result
   for (const result of [undefined, stored]) {
     type Observation = { title: string; subresources?: string[] };
     const observations: Observation[] = [];
-    const queue = { authorizeObservation: (d: Observation) => { observations.push(d); } };
+    const queue = { ...NO_JOB, authorizeObservation: (d: Observation) => { observations.push(d); } };
     const session = new McpSessionBase(disclosingHost(["server/jira"], result), queue as never);
 
     for (const [, disclose] of DISCLOSURES) await disclose(session);
@@ -317,7 +325,7 @@ it("reports the host's subresources on every disclosure, empty and stored result
 
 it("reports no subresources for a host that has none, leaving reads to addObserver", async () => {
   const observations: object[] = [];
-  const queue = { authorizeObservation: (d: object) => { observations.push(d); } };
+  const queue = { ...NO_JOB, authorizeObservation: (d: object) => { observations.push(d); } };
   const session = new McpSessionBase(disclosingHost(undefined), queue as never);
 
   for (const [, disclose] of DISCLOSURES) await disclose(session);
@@ -328,11 +336,82 @@ it("reports no subresources for a host that has none, leaving reads to addObserv
 
 it("hands nothing back from a disclosure the Workshop refuses to authorize", async () => {
   const refusal = new Error("A collaborator may not see this.");
-  const queue = { authorizeObservation: async () => { throw refusal; } };
+  const queue = { ...NO_JOB, authorizeObservation: async () => { throw refusal; } };
   const stored = { status: "ok" as const, content: [], text: "Created PROJ-1" };
   const session = new McpSessionBase(disclosingHost(["server/jira"], stored), queue as never);
 
   for (const [family, disclose] of DISCLOSURES) {
     await expect(disclose(session), family).rejects.toBe(refusal);
   }
+});
+
+// What a session reaches for a job: the Workshop's answer comes before anything reaches the
+// endpoint, so a refused call sends nothing and stages nothing.
+function jobProbe(refuse: (operation: JobOperation) => string | undefined) {
+  const operations: JobOperation[] = [];
+  const reached: string[] = [];
+  const readEntry = classifyTool({ name: "get_issue", annotations: { readOnlyHint: true } }, "byo");
+  const writeEntry = classifyTool({ name: "create_issue" }, "byo");
+  const host = {
+    serverName: "GitHub",
+    endpoint: "https://mcp.example.com",
+    scope: {},
+    tools: async () => { reached.push("tools"); return [readEntry, writeEntry]; },
+    searchTools: async () => { reached.push("searchTools"); return []; },
+    findTool: async (name: string) => {
+      reached.push("findTool");
+      return name === "get_issue" ? readEntry : name === "create_issue" ? writeEntry : undefined;
+    },
+    call: async (fn: (client: never) => Promise<unknown>) => {
+      reached.push("call");
+      return fn({ callTool: async () => ({ content: [{ type: "text", text: "ok" }] }) } as never);
+    },
+    stageAction: () => { reached.push("stageAction"); return { id: 1 }; },
+    discardStagedAction() {},
+    actionKindFor: () => ({ tag: "t", label: "t" }),
+  } as unknown as McpSessionHost;
+  const queue = {
+    authorizeObservation() {},
+    submitAction() { reached.push("submitAction"); },
+    checkJobOperation: async (operation: JobOperation) => {
+      operations.push(operation);
+      const refusal = refuse(operation);
+      if (refusal !== undefined) throw new Error(refusal);
+    },
+  };
+  return { session: new McpSessionBase(host, queue as never), operations, reached };
+}
+
+it("asks the job before resolving the tool, so a refusal sends nothing to the endpoint", async () => {
+  const { session, operations, reached } = jobProbe(() => "The job is revoked.");
+
+  await expect(session.callTool("get_issue", { repo: "acme/other" })).rejects.toThrow(/revoked/);
+  await expect(session.callTool("create_issue", {})).rejects.toThrow(/revoked/);
+  await expect(session.listTools()).rejects.toThrow(/revoked/);
+  await expect(session.listTools({ search: "issue" })).rejects.toThrow(/revoked/);
+  await expect(session.listTools({ name: "get_issue" })).rejects.toThrow(/revoked/);
+
+  expect(reached).toEqual([]);
+  expect(operations[0]).toEqual({ tool: "get_issue", args: { repo: "acme/other" } });
+});
+
+it("asks again with the access once it is known, before a call or a staged write", async () => {
+  const { session, operations, reached } = jobProbe(
+    operation => operation.access === "write" ? "Reads only." : undefined);
+
+  await expect(session.callTool("get_issue", { number: 1 })).resolves.toMatchObject({ status: "ok" });
+  expect(operations.map(operation => operation.access)).toEqual([undefined, "read"]);
+  reached.length = 0;
+
+  await expect(session.callTool("create_issue", { title: "x" })).rejects.toThrow(/Reads only/);
+  // The catalog may have been read to learn the tool is a write, but nothing was staged or called.
+  expect(reached).not.toContain("stageAction");
+  expect(reached).not.toContain("call");
+  expect(reached).not.toContain("submitAction");
+});
+
+it("sends a catalog look as such, so a job's tool pins do not refuse it", async () => {
+  const { session, operations } = jobProbe(() => undefined);
+  await session.listTools();
+  expect(operations).toEqual([{ tool: "listTools", args: {}, catalog: true }]);
 });

@@ -21,6 +21,9 @@ import {
 } from "../sheets-fixture";
 
 class TestApprovalQueue extends RpcTarget implements ApprovalQueue {
+  // A test queue serves no job, so it permits every operation.
+  async checkJobOperation(): Promise<void> {}
+
   readonly observations: ObservationDescription[] = [];
   /** Set to refuse every observation. */
   refuses = false;

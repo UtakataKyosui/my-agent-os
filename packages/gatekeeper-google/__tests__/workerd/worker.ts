@@ -178,6 +178,9 @@ class TestApprovalQueue extends RpcTarget {
     this.#rejection = rejection;
   }
 
+  // A test queue serves no job, so it permits every operation.
+  async checkJobOperation(): Promise<void> {}
+
   /** Deny the next observation whose title matches, once. */
   failNextObservation(title: string): void {
     this.#failTitle = title;

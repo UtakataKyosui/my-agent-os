@@ -140,6 +140,7 @@ async function renderProposalChat(options: {
     getChatHistory: async () => ({ messages: options.history }),
     listChats: async () => [options.metadata ?? chatMetadata()],
     listModels: async () => [],
+    getChatJob: async () => null,
     onRpcBroken: () => {},
     subscribeToChat: (next: AiChatSubscriber) => {
       subscriber = next

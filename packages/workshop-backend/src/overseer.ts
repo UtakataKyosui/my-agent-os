@@ -1,5 +1,9 @@
 import { RpcCompatible, RpcStub, RpcTarget } from "capnweb";
-import type { ChatTimelineHead, GadgetSnapshotClient } from "@gadgets/workshop-shared/api";
+import type {
+  ChatTimelineHead, GadgetSnapshotClient, JobArtifactRef, JobConnection, JobDefinition, JobProposal,
+  JobProposalRequest, JobRoleId, JobSkillStatus,
+} from "@gadgets/workshop-shared/api";
+import type { JobOperation } from "@gadgets/workshop-shared/gatekeeper";
 import { skipRpcValidation, validateRpc } from "capnweb-validate";
 import { Overseer, WorkspaceMetadata, UiBundle, WorkpieceId, WorkpieceSummary, WorkpiecesSubscriber, GadgetClient, GadgetBindingInfo, GatekeeperClient, ActionLogEntry, ActionsSubscriber, ActionHistoryFilter, ActionHistoryPage, ChatGadgetPinRecord, MainlineMergeGadget, ChatCodeBase, ChatGadgetPinState, CodeChangeSubmission, CommitInfo, FileAtCommit, MAX_READ_FILES_PER_CALL, TreeNode, MergeChangesResult, AiChatMetadata, AiChatMessage, AiChatHistoryPage, AiChatSubscriber, AiChatAuthorInfo, AiModelConfig, AiToolCall, AiChatMessageBody, AgentSpawnerConfig, AGENT_SPAWNER_CONNECTION_ID, AI_MODEL_CONNECTION_ID, type ModelKind, ADMIN_CONNECTION_ID, ConsoleLogSubscriber, ConsoleLogEvent, CapsuleSpecifier, CollaboratorInfo, CollaboratorRole, CollaboratorAccess, CollaboratorGrant, AffectedCollaborator, ShareLinkInfo, GatekeeperCreationSpec, ObserverConfigCallback, ObserverBindingNeed, ObserverBindingFailure, BlueprintBindingAnnotation, BlueprintBinding, BlueprintMetadata, BlueprintOutput, BlueprintMerge, ApplyBlueprintResult, GadgetUpstream, MessageFormatRef, isOutputIcon, SpawnerEnvTarget, BlueprintGadgetSummary, BlueprintUnpublishedChanges, AiChatStreamEvent, BlueprintScreenshotUpload, BLUEPRINT_SCREENSHOT_R2_PREFIX, blueprintScreenshotUrl, ChatAttachmentHandle, ChatAttachmentRef, ChatMessageOptions, MessageFocus, MAX_FOCUS_ANCHOR_LENGTH, MAX_FOCUS_LABEL_LENGTH, MAX_FOCUS_CONTEXT_LENGTH, BoundHookInfo, PreApprovableAction, PresenceParticipant, PresenceSubscriber, SlashCommandChoice, SlashCommandRequest, validateBindingName, createOpenWorkspaceError, OPEN_WORKSPACE_ERROR_CODES, createGatekeeperError, GATEKEEPER_ERROR_CODES, resolveSiteName, modelKind, WORKSPACE_FILE_QUOTA_BYTES, WORKSPACE_STORAGE_LIMIT_BYTES, WORKSPACE_STORAGE_WARNING_BYTES, WORKSPACE_TURN_QUOTA_BYTES } from '@gadgets/workshop-shared/api'
 import {
@@ -43,7 +47,7 @@ import {
   type GadgetRecord, type GatekeeperCaller, type PendingUserUpdate,
   type GatekeeperClass, type GatekeeperRecord, type ObserverRecord, type OverseerStorage,
   isChatParticipation, type StoredAssistantMessage, type StoredChatMessage, type StoredChatMetadata,
-  type StoredActionDescription, type WorkpieceRecord, type WorktreeRecord,
+  type JobRecord, type StoredActionDescription, type WorkpieceRecord, type WorktreeRecord,
 } from "./storage-schema/overseer-storage";
 import type { UserAiModelRecord, WorkspaceOutputEntry } from "./storage-schema/user-storage";
 import {
@@ -147,6 +151,11 @@ import { SharingOpen, type VerificationFailureCause } from "./sharing-metrics";
 import type { ProductAnalyticsConnectionType, ProductAnalyticsGadgetInput } from "./analytics";
 import { checkUsageAndBalance } from "./ai-gateway-billing/limits/usage-checker";
 import { normalizeAgentCatalog } from "./agent-catalog";
+import {
+  JOB_APPROVAL_TTL_MS, describeJob, jobDefinition, jobDigest, jobStartMessage, jobState,
+  isJobConnectionVendor, listJobDefinitions, refuseJobCodeSession, refuseJobConnection, refuseJobOperation, refuseJobWrite,
+  resolveJobGrants,
+} from "./agent-jobs";
 import { refreshCachedBalance } from "./ai-gateway-billing/cloudflare/connection-service";
 import {
   SharingManager, SharingCaller, accessIncludesGadget, accessIncludesLiveGadget,
@@ -7435,6 +7444,8 @@ class OverseerImpl implements AgentHooks {
   // one still pending is one staging holds, or one applying at once that the caller did not wait
   // for (see #stagedRun).
   #autoApprovable(record: ActionRecord & {type: "action"}): boolean {
+    // A job's write always waits for a person, in any mode and under any rule.
+    if (record.jobId !== undefined) return false;
     let chatId = record.caller.from !== "hook" ? record.caller.chatId : undefined;
     let meta = chatId === undefined ? undefined : this.storage.chatMeta.get(chatId);
     return meta !== undefined && actionBranch(record) !== null &&
@@ -7590,6 +7601,7 @@ class OverseerImpl implements AgentHooks {
     using _then = this.#thenApplyStaged(gatekeeperId, items.map(item => item.record));
     using _decision = this.claimDecision(...items.map(item => item.record.id));
     if (items.length === 0) return;
+    for (let {record} of items) this.#assertJobAppliesAction(record);
     if (this.creationPending(gatekeeperId)) {
       if (!accepts) throw new Error("This resource isn't saved yet. Save it to an account first.");
       return await this.#acceptUnsaved(gatekeeper, gatekeeperId, adopted, items);
@@ -7600,6 +7612,9 @@ class OverseerImpl implements AgentHooks {
     }
     for (let {record, resolvedBy, autoApproved, eligible} of items) {
       if (eligible?.() === false) return;
+      // Asked again before each call: an earlier one may have awaited long enough for a job to be
+      // revoked or to lapse.
+      this.#assertJobAppliesAction(record);
       try {
         // The apply-time cache stub is scoped to the gatekeeper AND to this action (approval can
         // happen long after the session that queued it, so the queue-time stub is gone) -- the
@@ -7761,6 +7776,7 @@ class OverseerImpl implements AgentHooks {
       let stop = items.findIndex(item => item.eligible?.() === false);
       if (stop >= 0) items = items.slice(0, stop);
       if (items.length === 0) return;
+      for (let {record} of items) this.#assertJobAppliesAction(record);
       let resumed = new Set<number>();
       this.storage.transaction(() => {
         for (let {record: {id}} of items) {
@@ -8211,6 +8227,9 @@ class OverseerImpl implements AgentHooks {
       }
     }
 
+    // A job whose grants cover the connection loses its authority with it.
+    this.#revokeJobsCovering(id);
+
     this.ctx.facets.delete(`gatekeeper${id}`);
     this.storage.gatekeepers.delete(id);
     this.sessionWatchers.end(`gatekeeper:${id}`);
@@ -8219,6 +8238,12 @@ class OverseerImpl implements AgentHooks {
 
   // Open the session behind a binding loopback.
   startGatekeeperSession(target: BindingLoopbackTarget, caller: GatekeeperCaller): Promise<any> {
+    // A job's chat reaches workspace code, worktrees and Git only if its job may change code.
+    // (A connection is checked where its session opens: openGatekeeperSession.)
+    if (target.type !== "gatekeeper") {
+      let refusal = this.#jobRefusal(caller, job => refuseJobCodeSession(job, new Date()));
+      if (refusal !== undefined) return Promise.reject(new Error(refusal));
+    }
     switch (target.type) {
       case "gadget": {
         if (caller.from === "agent") this.#gadgetInvoked(caller.chatId, target.id);
@@ -8975,6 +9000,282 @@ class OverseerImpl implements AgentHooks {
     };
   }
 
+  // =======================================================================================
+  // Agent jobs (see agent-jobs.ts)
+  //
+  // A job's chat is one in `jobChats`. Everything such a chat reaches is judged by the job's
+  // record at that moment: where a connection's session opens, before a gatekeeper sends a call
+  // (ApprovalQueue.checkJobOperation), when a write is queued, and again just before it is applied.
+  // A job chat whose job cannot be read, and a job that is not approved, revoked or expired, has no
+  // access. An ordinary chat is not in `jobChats` and is never touched by any of this.
+  // =======================================================================================
+
+  // The job of chat `chatId`: undefined for an ordinary chat; `{job: undefined}` for a job chat
+  // whose job cannot be read, which has no access.
+  #chatJob(chatId: number): {job: JobRecord | undefined} | undefined {
+    let link = this.storage.jobChats.get(chatId);
+    return link === undefined ? undefined : {job: this.storage.jobs.get(link.jobId)};
+  }
+
+  // The chat a call acts in for a job's sake: an agent's, or a gadget's within a chat. A user's
+  // own session or a hook firing is not the agent.
+  #jobChatOf(caller: GatekeeperCaller): number | undefined {
+    return caller.from === "agent" || caller.from === "gadget" ? caller.chatId : undefined;
+  }
+
+  // Why the job behind `caller` refuses, by `refuse`, or undefined: no refusal, or no job.
+  #jobRefusal(caller: GatekeeperCaller, refuse: (job: JobRecord | undefined) => string | undefined)
+      : string | undefined {
+    let chatId = this.#jobChatOf(caller);
+    let entry = chatId === undefined ? undefined : this.#chatJob(chatId);
+    return entry === undefined ? undefined : refuse(entry.job);
+  }
+
+  #callerJobId(caller: GatekeeperCaller): string | undefined {
+    let chatId = this.#jobChatOf(caller);
+    return chatId === undefined ? undefined : this.storage.jobChats.get(chatId)?.jobId;
+  }
+
+  // Throws unless a job chat's job may open a session on connection `id`.
+  assertJobMayOpenSession(caller: GatekeeperCaller, id: number): void {
+    let refusal = this.#jobRefusal(caller, job => refuseJobConnection(job, new Date(), id));
+    if (refusal !== undefined) throw new Error(refusal);
+  }
+
+  // ApprovalQueue.checkJobOperation().
+  checkJobOperation(gatekeeperId: number, caller: GatekeeperCaller, operation: JobOperation)
+      : void {
+    let refusal = this.#jobRefusal(caller,
+        job => refuseJobOperation(job, new Date(), gatekeeperId, operation));
+    if (refusal === undefined) return;
+    this.logger.info("job operation refused", {
+      event: "job.operation.refused", gatekeeperId, jobId: this.#callerJobId(caller),
+    });
+    throw new Error(refusal);
+  }
+
+  // Throws, recording why on the action, unless the job `record` was queued under may still write
+  // through its connection. Run before every call that sends it.
+  #assertJobAppliesAction(record: ActionRecord & {type: "action"}): void {
+    if (record.jobId === undefined) return;
+    let refusal = refuseJobWrite(
+        this.storage.jobs.get(record.jobId), new Date(), record.gatekeeperId);
+    if (refusal === undefined) return;
+    this.#settlePending(record.id, {message: refusal, retryable: false});
+    this.logger.info("job action refused at apply", {
+      event: "job.apply.refused", actionId: record.id, jobId: record.jobId,
+    });
+    throw new Error(refusal);
+  }
+
+  // Revokes each job whose grants cover connection `id`, which is going away.
+  #revokeJobsCovering(id: number): void {
+    for (let job of Array.from(this.storage.jobs.list())) {
+      if (!job.revokedAt && job.grants.some(grant => grant.connectionId === id)) {
+        this.#endJob(job);
+      }
+    }
+  }
+
+  // Ends a job's authority at once, and stops the agent of its chat.
+  #endJob(job: JobRecord): void {
+    job.revokedAt = new Date();
+    this.storage.jobs.put(job);
+    if (job.chatId !== undefined && this.storage.chatMeta.get(job.chatId)) {
+      this.cancelAgent(job.chatId);
+    }
+  }
+
+  // The job chat's tool policy for the agent loop (AgentHooks.jobToolPolicy): undefined for an
+  // ordinary chat. A job chat whose job cannot be read may change nothing.
+  jobToolPolicy(chatId: number): {codeChange: boolean} | undefined {
+    let entry = this.#chatJob(chatId);
+    return entry && {codeChange: refuseJobCodeSession(entry.job, new Date()) === undefined};
+  }
+
+  // Called with a deleted chat: its job is over, and nothing can come back to it.
+  jobChatDeleted(chatId: number): void {
+    let entry = this.#chatJob(chatId);
+    if (entry?.job && !entry.job.revokedAt) {
+      entry.job.revokedAt = new Date();
+      this.storage.jobs.put(entry.job);
+    }
+    this.storage.jobChats.delete(chatId);
+  }
+
+  #requireJob(jobId: string, userId: string, ownerMay = false): JobRecord {
+    let job = this.storage.jobs.get(jobId);
+    if (!job || (job.proposedBy !== userId && !(ownerMay && userId === this.ownerId))) {
+      throw new Error("No such job.");
+    }
+    return job;
+  }
+
+  // What the workspace offers as each of the definition's skills: exactly one skill command of
+  // that name, or the skill is unresolved.
+  async #jobSkillChoices(definition: JobDefinition)
+      : Promise<{status: JobSkillStatus, choice?: SlashCommandChoice}[]> {
+    let commands = (await this.listSlashCommands()).filter(command => !command.selection.builtin);
+    return definition.skills.map(skill => {
+      let matches = commands.filter(command => command.name === skill.id);
+      return {
+        status: {id: skill.id, purpose: skill.purpose, resolved: matches.length === 1},
+        ...(matches.length === 1 ? {choice: matches[0]} : {}),
+      };
+    });
+  }
+
+  async #jobProposal(job: JobRecord): Promise<JobProposal> {
+    let skills = (await this.#jobSkillChoices(job.definition)).map(entry => entry.status);
+    return describeJob(job, skills, new Date());
+  }
+
+  listJobDefinitions(): JobDefinition[] {
+    return listJobDefinitions();
+  }
+
+  getJobDefinition(role: JobRoleId): JobDefinition {
+    return jobDefinition(role);
+  }
+
+  listJobConnections(): JobConnection[] {
+    return [...this.storage.gatekeepers.list()]
+        .filter(record => isJobConnectionVendor(connectionVendorId(record)))
+        .map(record => ({connectionId: record.id, title: record.resourceTitle || `Connection ${record.id}`}));
+  }
+
+  async proposeJob(userId: string, role: JobRoleId, request: JobProposalRequest)
+      : Promise<JobProposal> {
+    let definition = jobDefinition(role);
+    let grants = resolveJobGrants(definition, request, id => {
+      let record = this.storage.gatekeepers.get(id);
+      return record && {
+        title: record.resourceTitle || `Connection ${id}`,
+        vendorId: connectionVendorId(record),
+      };
+    });
+    let handoff: JobArtifactRef | undefined;
+    if (request.handoffFrom !== undefined) {
+      let source = this.#requireJob(request.handoffFrom, userId);
+      if (source.chatId === undefined) {
+        throw new Error("That job has not run, so it has no deliverables to continue from.");
+      }
+      handoff = {jobId: source.id, role: source.role, chatId: source.chatId,
+                 deliverables: [...source.definition.deliverables]};
+    }
+    // Proposals nobody approved within a lifetime are dropped, so they cannot pile up.
+    let now = new Date();
+    for (let old of Array.from(this.storage.jobs.list())) {
+      if (!old.approval && old.chatId === undefined &&
+          now.getTime() - old.proposedAt.getTime() > JOB_APPROVAL_TTL_MS) {
+        this.storage.jobs.delete(old.id);
+      }
+    }
+    let job: JobRecord = {
+      id: crypto.randomUUID(), role, definition, grants,
+      ...(handoff ? {handoff} : {}),
+      digest: await jobDigest({role, definition, grants, handoff}),
+      proposedBy: userId, proposedAt: now,
+    };
+    this.storage.jobs.put(job);
+    return this.#jobProposal(job);
+  }
+
+  async approveJob(userId: string, jobId: string, digest: string): Promise<JobProposal> {
+    let job = this.#requireJob(jobId, userId);
+    if (jobState(job, new Date()) !== "proposed") {
+      throw new Error(`The job is ${jobState(job, new Date())}, so it cannot be approved.`);
+    }
+    if (digest !== job.digest) {
+      throw new Error("The proposal you read is not the one being approved. Review it again.");
+    }
+    // What was read must still be what the server would propose now: the definition, and each
+    // connection (its existence, its kind and its title).
+    let definition = jobDefinition(job.role);
+    let grants = resolveJobGrants(definition, {grants: job.grants}, id => {
+      let record = this.storage.gatekeepers.get(id);
+      return record && {
+        title: record.resourceTitle || `Connection ${id}`,
+        vendorId: connectionVendorId(record),
+      };
+    });
+    if (await jobDigest({role: job.role, definition, grants, handoff: job.handoff}) !==
+        job.digest) {
+      throw new Error("The job or a connection it covers has changed since it was proposed. " +
+          "Propose it again.");
+    }
+    let described = await this.#jobProposal(job);
+    if (described.blockers.length > 0) throw new Error(described.blockers.join(" "));
+    if (job.handoff && this.storage.jobs.get(job.handoff.jobId)?.chatId !== job.handoff.chatId) {
+      throw new Error("The job this one continues from is gone.");
+    }
+    let now = new Date();
+    job.approval = {by: userId, at: now, expiresAt: new Date(now.getTime() + JOB_APPROVAL_TTL_MS)};
+    this.storage.jobs.put(job);
+    this.logger.info("job approved", {event: "job.approved", jobId: job.id});
+    return this.#jobProposal(job);
+  }
+
+  async revokeJob(userId: string, jobId: string): Promise<JobProposal> {
+    let job = this.#requireJob(jobId, userId, true);
+    if (!job.revokedAt) {
+      this.#endJob(job);
+      this.logger.info("job revoked", {event: "job.revoked", jobId: job.id});
+    }
+    return this.#jobProposal(job);
+  }
+
+  getJob(userId: string, jobId: string): Promise<JobProposal> {
+    return this.#jobProposal(this.#requireJob(jobId, userId, true));
+  }
+
+  async getChatJob(chatId: number): Promise<JobProposal | null> {
+    let entry = this.#chatJob(chatId);
+    if (!entry) return null;
+    if (!entry.job) throw new Error("This chat's job cannot be read.");
+    return this.#jobProposal(entry.job);
+  }
+
+  // Starts the chat of an approved job: `newChat()` with the job's skills put before the input and
+  // the job bound to the new chat in the step that creates it.
+  async startJob(clientUser: DurableObjectStub<UserDurableObject>, userMeta: UserChatContext,
+                 userId: string, jobId: string, input: string, mode: ChatMode): Promise<number> {
+    let job = this.#requireJob(jobId, userId);
+    this.#assertJobStartable(job);
+    if (!input.trim()) throw new Error("Give the job its input.");
+    let skills: {id: string, text: string}[] = [];
+    for (let {status, choice} of await this.#jobSkillChoices(job.definition)) {
+      if (!choice) throw new Error(`The standard skill "${status.id}" is not available in this ` +
+          `workspace, so the job does not start.`);
+      let prepared = await this.#prepareChatMessage({id: choice.selection, args: ""}, false);
+      if (prepared.message === undefined) {
+        throw new Error(`The standard skill "${status.id}" gave no text, so the job does not start.`);
+      }
+      skills.push({id: status.id, text: prepared.message});
+    }
+    return this.newChat(clientUser, userMeta, jobStartMessage(job, skills, input), mode,
+                        undefined, job.id);
+  }
+
+  // Throws unless `job` is approved, in date and has no chat yet.
+  #assertJobStartable(job: JobRecord): void {
+    let state = jobState(job, new Date());
+    if (state !== "approved") throw new Error(`The job is ${state}, so it cannot start.`);
+    if (job.chatId !== undefined || [...this.storage.jobChats.list()].some(link => link.jobId === job.id)) {
+      throw new Error("The job has started already. Propose another job to run again.");
+    }
+  }
+
+  // Binds `jobId` to the chat being created, in the step that creates it.
+  #bindJobToChat(jobId: string, chatId: number): void {
+    let job = this.storage.jobs.get(jobId);
+    if (!job) throw new Error("No such job.");
+    this.#assertJobStartable(job);
+    job.chatId = chatId;
+    this.storage.jobs.put(job);
+    this.storage.jobChats.put({chatId, jobId});
+  }
+
   // Decides whether `caller` may send a `method` request for `url` through a FetchLoopback, and
   // records each request it allows. `executionId` is the executeCode call an agent caller's
   // fetcher was minted for; the webFetch tool's has none.
@@ -8986,6 +9287,11 @@ class OverseerImpl implements AgentHooks {
     // A fetcher can outlive its workspace. A deleted one's storage reads as unrestricted, and must
     // stay empty, so nothing is allowed or recorded.
     if (!this.ownerId) return {allowed: false, message: "Workspace has been deleted."};
+
+    // A job's chat sends nothing to the open web: the grants are what it may reach.
+    if (this.#jobRefusal(caller, () => "A job's chat may not fetch from the web.") !== undefined) {
+      return {allowed: false, message: "A job's chat may not fetch from the web."};
+    }
 
     // As for the execution's gatekeeper sessions (ApprovalQueueImpl), and checked after the await
     // above. Past this check an agent's turn is still running, so a card it asks for will attach to
@@ -9169,6 +9475,12 @@ class OverseerImpl implements AgentHooks {
       throw new Error("This action was blocked because its chat has been deleted.");
     }
 
+    // A job's chat queues a write only through a connection its job may write through, and the
+    // action keeps the job, so that applying it asks the job again.
+    let jobRefusal = this.#jobRefusal(caller, job => refuseJobWrite(job, new Date(), gatekeeperId));
+    if (jobRefusal !== undefined) throw new Error(jobRefusal);
+    let jobId = this.#callerJobId(caller);
+
     // Restricted mode: the approver vouches for the text they read, and a push's commits cannot
     // be reviewed as text here, so a push is refused outright until there is a UI to review
     // commits. Any other action pends for manual approval; one whose description is not complete
@@ -9204,6 +9516,7 @@ class OverseerImpl implements AgentHooks {
       state: "pending",
       type: "action",
       description,
+      ...(jobId !== undefined ? {jobId} : {}),
       // A mainline gadget's action would apply at once as the owner (see #stagedRun), which a
       // "use" collaborator using the gadget is not, so it waits for a user who may apply it,
       // unless a rule covers it, for as long as one does.
@@ -9870,6 +10183,7 @@ class OverseerImpl implements AgentHooks {
       id: number, facet: Fetcher<Gatekeeper<Session>>, caller: GatekeeperCaller,
       executionId?: string, holder?: SessionHolder): Promise<RpcStub<Session>> {
     this.assertGatekeeperUsable(id);
+    this.assertJobMayOpenSession(caller, id);
     await this.settleMoves(id, facet as unknown as ApplyingGatekeeperFacet);
     let leave = holder && this.joinSession(holder);
     let queue = this.storage.gatekeepers.get(id)?.creationSpec.type === "agentSpawner"
@@ -10361,6 +10675,7 @@ class OverseerImpl implements AgentHooks {
     initialMessage: string | SlashCommandRequest,
     mode: ChatMode,
     {capsules, attachments, formats, focus}: ChatMessageOptions = {},
+    jobId?: string,
   ): Promise<number> {
     if (typeof initialMessage !== "string" && (capsules?.length || attachments?.length || focus)) {
       throw new Error("Slash commands cannot include resources, attachments or a focus.");
@@ -10392,6 +10707,8 @@ class OverseerImpl implements AgentHooks {
       }
       this.storage.chatMeta.put(meta);
       this.storage.chatContext.put({...this.getChatAgentContext(chatId), attachmentsMigrated: true});
+      // Throws, and so undoes the chat, if the job lapsed or started elsewhere meanwhile.
+      if (jobId !== undefined) this.#bindJobToChat(jobId, chatId);
 
       this.#commitPreparedChatMessage(
           chatId, timestamp, userMeta.profile, prepared, capsules, canonicalAttachments, formats,
@@ -10454,6 +10771,10 @@ class OverseerImpl implements AgentHooks {
   ): Promise<void> {
     if (typeof message !== "string" && (capsules?.length || attachments?.length || focus)) {
       throw new Error("Slash commands cannot include resources, attachments or a focus.");
+    }
+    // A job gets its skills when it starts; a command could pull in text the approval never named.
+    if (typeof message !== "string" && this.#chatJob(chatId)) {
+      throw new Error("A job's chat takes no slash commands: its skills were given when it started.");
     }
     let canonicalAttachments = this.canonicalizeChatAttachmentRefs(attachments);
     this.assertChatNotActive(chatId);
@@ -17217,6 +17538,47 @@ class OverseerClientInterface extends RpcTarget implements Overseer {
     return this.impl.sendChatMessage(this.#clientUser, userMeta, chatId, message, options);
   }
 
+  async listJobDefinitions(): Promise<JobDefinition[]> {
+    return this.impl.listJobDefinitions();
+  }
+
+  async listJobConnections(): Promise<JobConnection[]> {
+    return this.impl.listJobConnections();
+  }
+
+  async getJobDefinition(role: JobRoleId): Promise<JobDefinition> {
+    return this.impl.getJobDefinition(role);
+  }
+
+  proposeJob(role: JobRoleId, request: JobProposalRequest): Promise<JobProposal> {
+    return this.impl.proposeJob(this.clientUserId, role, request);
+  }
+
+  approveJob(jobId: string, digest: string): Promise<JobProposal> {
+    return this.impl.approveJob(this.clientUserId, jobId, digest);
+  }
+
+  revokeJob(jobId: string): Promise<JobProposal> {
+    return this.impl.revokeJob(this.clientUserId, jobId);
+  }
+
+  getJob(jobId: string): Promise<JobProposal> {
+    return this.impl.getJob(this.clientUserId, jobId);
+  }
+
+  getChatJob(chatId: number): Promise<JobProposal | null> {
+    this.impl.getChatMetaOrThrow(chatId);
+    return this.impl.getChatJob(chatId);
+  }
+
+  async startJob(jobId: string, input: string, chosenModelId: string | null, mode: ChatMode)
+      : Promise<number> {
+    let userMeta = await retryOnDoReset(
+        () => this.#clientUser.getChatContext(chosenModelId), this.impl.logger);
+    return this.impl.startJob(
+        this.#clientUser, userMeta, this.clientUserId, jobId, input, mode);
+  }
+
   async setChatTitle(chatId: number, title: string): Promise<void> {
     let meta = this.impl.storage.chatMeta.get(chatId);
     if (!meta) {
@@ -17273,6 +17635,7 @@ class OverseerClientInterface extends RpcTarget implements Overseer {
     this.impl.proposedChangesChanged(chatId);
     this.impl.storage.chatMeta.delete(chatId);
     this.impl.storage.chatContext.delete(chatId);
+    this.impl.jobChatDeleted(chatId);
     for (let event of Array.from(this.impl.storage.chatNotifications.list({prefix: chatKeyPrefix(chatId)}))) {
       this.impl.storage.chatNotifications.deleteRecord(event);
     }
@@ -17945,6 +18308,20 @@ class UseOverseerInterface extends RpcTarget implements Overseer {
   }
   async sendChatMessage(_chatId: number, _message: string | SlashCommandRequest,
                         _modelId: string | null, _options?: ChatMessageOptions): Promise<void> {
+    this.#deny();
+  }
+  async listJobDefinitions(): Promise<JobDefinition[]> { this.#deny(); }
+  async getJobDefinition(_role: JobRoleId): Promise<JobDefinition> { this.#deny(); }
+  async listJobConnections(): Promise<JobConnection[]> { this.#deny(); }
+  async proposeJob(_role: JobRoleId, _request: JobProposalRequest): Promise<JobProposal> {
+    this.#deny();
+  }
+  async approveJob(_jobId: string, _digest: string): Promise<JobProposal> { this.#deny(); }
+  async revokeJob(_jobId: string): Promise<JobProposal> { this.#deny(); }
+  async getJob(_jobId: string): Promise<JobProposal> { this.#deny(); }
+  async getChatJob(_chatId: number): Promise<JobProposal | null> { this.#deny(); }
+  async startJob(_jobId: string, _input: string, _modelId: string | null, _mode: ChatMode)
+      : Promise<number> {
     this.#deny();
   }
   async uploadBlob(_content: Uint8Array | {stream: ReadableStream<Uint8Array>, byteLength: number})
@@ -19372,6 +19749,13 @@ class ApprovalQueueImpl extends RpcTarget implements ApprovalQueue {
     if (this.hookId !== undefined) requireLiveHook(this.impl, this.hookId);
     return this.impl.authorizeObservation(
         this.gatekeeperId, description, this.caller, this.executionId, this.hookId);
+  }
+
+  async checkJobOperation(operation: JobOperation): Promise<void> {
+    if (this.hookId !== undefined) requireLiveHook(this.impl, this.hookId);
+    let ended = this.#ended();
+    if (ended !== undefined) throw new Error(ended);
+    this.impl.checkJobOperation(this.gatekeeperId, this.caller, operation);
   }
 
   async getGitCache(): Promise<GitCache> {
