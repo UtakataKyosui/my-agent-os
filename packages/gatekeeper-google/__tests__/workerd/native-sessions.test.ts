@@ -209,6 +209,9 @@ async function getAccessToken(): Promise<string> {
 }
 
 class TestApprovalQueue extends RpcTarget implements ApprovalQueue {
+  // A test queue serves no job, so it permits every operation.
+  async checkJobOperation(): Promise<void> {}
+
   readonly observations: ObservationDescription[] = [];
   /** Titles, or whole descriptions, this queue refuses to authorize. */
   readonly refuse = new Set<string>();

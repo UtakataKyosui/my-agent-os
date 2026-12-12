@@ -16,6 +16,9 @@ import type { QueuedChange } from "../../src/slides-simulation";
 import { presentation, shape, slide, text } from "../slides-fixture";
 
 class TestApprovalQueue extends RpcTarget implements ApprovalQueue {
+  // A test queue serves no job, so it permits every operation.
+  async checkJobOperation(): Promise<void> {}
+
   readonly observations: ObservationDescription[] = [];
 
   async authorizeObservation(description: ObservationDescription): Promise<void> {

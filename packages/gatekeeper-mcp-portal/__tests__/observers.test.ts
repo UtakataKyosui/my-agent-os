@@ -62,6 +62,8 @@ function recordingQueue() {
     observations,
     dup() { return this; },
     authorizeObservation(description: Observation) { observations.push(description); },
+    // This queue serves no job, so it permits every operation.
+    async checkJobOperation() {},
   };
 }
 

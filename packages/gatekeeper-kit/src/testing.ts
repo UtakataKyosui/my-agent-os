@@ -91,6 +91,9 @@ class InertWatch extends RpcTarget {}
 
 /** The approval queue the harness hands one session: its view, and one way to answer. */
 class HarnessQueue extends RpcTarget implements ApprovalQueue {
+  // A test queue serves no job, so it permits every operation.
+  async checkJobOperation(): Promise<void> {}
+
   readonly #view: BranchView;
   readonly #ledger: Ledger;
   readonly #behavior: Behavior;

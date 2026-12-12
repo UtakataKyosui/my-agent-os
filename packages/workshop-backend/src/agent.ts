@@ -639,6 +639,13 @@ export interface AgentHooks {
                    bindings: Record<string, ChatBindingEntry>,
                    onOutputText?: (delta: string) => void,
                    worktreeTurn?: WorktreeTurnAccess, stopSignal?: AbortSignal): Promise<string>;
+  /**
+   * The tool policy of a job's chat, or undefined for an ordinary chat. A job's agent is offered
+   * only the tools below: none that widens its connections, and code tools only if the job may
+   * change code.
+   */
+  jobToolPolicy?(chatId: number): {codeChange: boolean} | undefined;
+
   consumeCapturedActions(chatId: number)
       : {actions: number[], accessedGadget: boolean, awaitDecision: boolean} | undefined;
   emitChatStreamEvent(chatId: number, event: AiChatStreamEvent): void;
@@ -1175,6 +1182,14 @@ let SPAWNED_AGENT_TOOLS = [
   "describeBinding",
   "executeCode",
 ] as const;
+
+// The tools offered to a job's agent. No tool adds a connection, a binding or a resource: what the
+// job may reach is what its approval named. The tools that change code are offered only to a job
+// that may change code.
+let JOB_READ_TOOLS = [
+  "readFile", "grep", "webFetch", "observeUserChanges", "describeBinding", "executeCode",
+] as const;
+let JOB_CODE_TOOLS = ["writeFile", "editFile", "createWorktree", "createGadget"] as const;
 
 // How the task reaches an agent spawned with spawn(): as the chat's first message.
 let SPAWNED_TASK_PROMPT = `
@@ -4528,6 +4543,13 @@ async function runAgentPass(
     // bindings, fetch the web, and work on worktrees (writes to gadgets are refused by
     // assertMayModifyWorkpiece).
     tools = Object.fromEntries(SPAWNED_AGENT_TOOLS.map(name => [name, tools[name]]));
+  }
+
+  let jobPolicy = hooks.jobToolPolicy?.(chatId);
+  if (jobPolicy) {
+    let offered: readonly string[] = jobPolicy.codeChange
+        ? [...JOB_READ_TOOLS, ...JOB_CODE_TOOLS] : JOB_READ_TOOLS;
+    tools = Object.fromEntries(offered.flatMap(name => tools[name] ? [[name, tools[name]]] : []));
   }
 
   // Calls that reached a tool's execute(), so tool_execution_end can tell the ones pi rejected.

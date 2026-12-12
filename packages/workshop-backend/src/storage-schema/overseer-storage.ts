@@ -26,7 +26,8 @@ import {
   type AlwaysAvailableResource,
   type AiChatMetadata, type BlueprintBindingAnnotation, type BlueprintMetadata,
   type BlueprintOutput, type ChatGadgetPinRecord, type ChatTimelineHead, type CollaboratorRole, type GadgetUpstream,
-  type GatekeeperCreationSpec, type PermissionEdge, type WorkpieceId,
+  type GatekeeperCreationSpec, type JobArtifactRef, type JobDefinition, type JobGrant,
+  type JobRoleId, type PermissionEdge, type WorkpieceId,
 } from "@gadgets/workshop-shared/api";
 import type { CodeChange } from "@gadgets/workshop-shared/code-change";
 import type {
@@ -507,6 +508,38 @@ export interface GitObjectMetadataRecord {
 }
 
 // =======================================================================================
+// Agent jobs
+
+/**
+ * A job as the workspace holds it (see `JobProposal` for what a client sees). The grants and the
+ * definition are the ones the approver read, kept as they were: nothing about an approved job is
+ * recomputed from the code or the connections later, so the approval stays what was approved.
+ */
+export type JobRecord = {
+  id: string;
+  role: JobRoleId;
+  definition: JobDefinition;
+  grants: JobGrant[];
+  handoff?: JobArtifactRef;
+
+  /** Fingerprint of the content above, which approval named. */
+  digest: string;
+
+  /** The profile that proposed it, and the only one that may approve or start it. */
+  proposedBy: string;
+  proposedAt: Date;
+
+  /** Set once approved. The approval lapses at `expiresAt`. */
+  approval?: {by: string; at: Date; expiresAt: Date};
+
+  /** Set when revoked, or when a connection its grants cover was removed. */
+  revokedAt?: Date;
+
+  /** The chat the job runs in, once started. */
+  chatId?: number;
+};
+
+// =======================================================================================
 // Actions and hooks
 
 export type GatekeeperCaller = {
@@ -585,6 +618,13 @@ export type ActionRecord = {
   resolvedBy?: AiChatAuthorInfo;  // set when resolved (approved/rejected); absent while pending (or legacy)
   autoApproved?: boolean;         // set when applied automatically rather than by a human
   applyError?: ApplyError;  // see ActionLogEntry.applyError
+
+  /**
+   * The job (JobRecord.id) whose chat submitted the action. It may be applied only while that job
+   * still has authority over the connection (see OverseerImpl.assertJobAppliesAction), and never
+   * automatically.
+   */
+  jobId?: string;
 
   /**
    * The reconciliation mark: set on each action a Gatekeeper.applyActions() call names, before
@@ -1868,6 +1908,16 @@ export function makeOverseerStorage(storage: DurableObjectStorage) {
       // needs no storage version: a workspace that never held a grant reads it as empty.
       adminGrants: collection<AdminAccessGrant>()({
         primaryKey: "id",
+      }),
+
+      // Agent jobs by id, and the job each job chat runs, by chat id. A chat in `jobChats` is a
+      // job chat: it runs only with its job's approval, and without a readable job it runs with
+      // no access to anything (see OverseerImpl.jobForChat).
+      jobs: collection<JobRecord>()({
+        primaryKey: "id",
+      }),
+      jobChats: collection<{chatId: number; jobId: string}>()({
+        primaryKey: "chatId",
       }),
 
       chatMeta: collection<StoredChatMetadata>()({

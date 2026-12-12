@@ -26,7 +26,7 @@
 import { RpcCompatible, RpcStub, RpcTarget } from "capnweb";
 import { AccountDescription, ActionKind, ActionDescription, AgentCatalog, AvatarImage, GatekeeperUiFrame, GatekeeperUserSelection, ObservationDescription, ResourceDescription, ResourceConfiguratorFrame, SupportedResource, VendorDescription, HookDescription } from "./gatekeeper.js";
 import type { BytesRef, CodeChange } from "./code-change.js";
-import type { GitOid } from "./gatekeeper.js";
+import type { GitOid, JobAccess } from "./gatekeeper.js";
 import type { UiFeatureFlags } from "./feature-flags.js";
 import type { GadgetFocus, UiModule } from "./gadget-ui.js";
 
@@ -6925,6 +6925,48 @@ export interface Overseer extends RpcTarget {
   sendChatMessage(chatId: number, message: string | SlashCommandRequest, modelId: string | null,
                   options?: ChatMessageOptions): Promise<void>;
 
+  /** The four roles' job definitions, as the server fixes them. */
+  listJobDefinitions(): Promise<JobDefinition[]>;
+
+  /** One role's job definition. Refuses a role the server does not define. */
+  getJobDefinition(role: JobRoleId): Promise<JobDefinition>;
+
+  /** The workspace's MCP connections, which are the only ones a job grant can name. */
+  listJobConnections(): Promise<JobConnection[]>;
+
+  /**
+   * Prepares a job for `role`, which grants nothing yet. The server resolves the request against
+   * the definition and the workspace's connections and returns what approving it would allow, with
+   * the reasons it cannot be approved if any (`blockers`). A request outside the definition (a
+   * service the role lacks, more access than it allows, a connection that is not an MCP
+   * connection) is refused with the reason.
+   */
+  proposeJob(role: JobRoleId, request: JobProposalRequest): Promise<JobProposal>;
+
+  /**
+   * Approves the job as proposed. `digest` is the one the proposal came with: if the server's
+   * content has changed since, the approval is refused and the client shows the new proposal. The
+   * approval lapses after a fixed time, or at once on `revokeJob()` or when a connection it covers
+   * is removed.
+   */
+  approveJob(jobId: string, digest: string): Promise<JobProposal>;
+
+  /** Ends a job's authority at once, including for actions it has queued that are not applied. */
+  revokeJob(jobId: string): Promise<JobProposal>;
+
+  /** A job as the server holds it now, or refuses when it is not this workspace's. */
+  getJob(jobId: string): Promise<JobProposal>;
+
+  /** The job a chat runs, or null for an ordinary chat. */
+  getChatJob(chatId: number): Promise<JobProposal | null>;
+
+  /**
+   * Starts the chat of an approved job that has none. The chat runs with what the approval covers
+   * and nothing else. The job's standard skills are put before `input`; it is refused when one does
+   * not resolve. Returns the chat's id, as `newChat()` does.
+   */
+  startJob(jobId: string, input: string, modelId: string | null, mode: ChatMode): Promise<number>;
+
   /**
    * Store raw bytes, such as a file to attach, as an immutable Git blob and return its OID. The OID
    * comes back after durable storage. Retrying identical bytes returns the same OID. This does not
@@ -8810,6 +8852,218 @@ export type AiToolCall = {
   /** The new gatekeeper workpiece; replay re-binds it rather than creating again. */
   output?: {gatekeeperId: WorkpieceId};
 });
+
+// =======================================================================================
+// Agent jobs
+// =======================================================================================
+
+/** The four roles a job runs as. A role selects a job definition; it grants nothing by itself. */
+export type JobRoleId = "requirements" | "implementation" | "review" | "design";
+
+/** The most connections one job may be granted. */
+export const MAX_JOB_GRANTS = 8;
+
+/** The most resource rules one grant may carry. */
+export const MAX_JOB_GRANT_RULES = 8;
+
+/** The most values one resource rule may list. */
+export const MAX_JOB_RULE_VALUES = 32;
+
+/** The most tools one grant may pin. */
+export const MAX_JOB_GRANT_TOOLS = 32;
+
+/** One service a role's job may reach through an MCP connection, and how far. */
+export type JobServerDefinition = {
+  /** The service's name. A grant names it to say which service its connection stands for. */
+  server: string;
+
+  /** The most any grant for this service may allow: "read" means the job never changes it. */
+  maxAccess: JobAccess;
+
+  /** What the job may do there, in words for the approver. */
+  operations: string;
+
+  /** What those operations may be aimed at, in words for the approver. */
+  targets: string;
+};
+
+/** A standard skill a job runs with. */
+export type JobSkillDefinition = {
+  /** The skill's name, which must match a skill command the workspace offers. */
+  id: string;
+
+  /** What the skill is for in this job. */
+  purpose: string;
+};
+
+/**
+ * What the server fixes for one role's job, whatever a client asks: the standard skills, the
+ * services and the most the job may do on each, the targets, and the deliverables. The client
+ * shows it and cannot widen it.
+ */
+export type JobDefinition = {
+  /** The role this definition belongs to. */
+  role: JobRoleId;
+
+  /** The role's representative job. */
+  jobKind: string;
+
+  /** The role's name for display. */
+  title: string;
+
+  /** What the role does and what it answers for, in a sentence. */
+  summary: string;
+
+  /** What to give the job when starting it, shown beside the input. */
+  inputGuide: string;
+
+  /** The job's four stages, in order. */
+  steps: string[];
+
+  /** The standard skills, each of which must resolve before the job starts. */
+  skills: JobSkillDefinition[];
+
+  /** The services the job may reach. A service not listed here is refused. */
+  servers: JobServerDefinition[];
+
+  /** Whether the job may change code in the workspace. Only an implementation job may. */
+  codeChange: boolean;
+
+  /** The workspace content the job may work on, in words for the approver. */
+  workTargets: string;
+
+  /** What the job hands over. */
+  deliverables: string[];
+};
+
+/** A limit on one argument of the calls a grant allows. */
+export type JobResourceRule = {
+  /** The name of a top-level argument of the tool call. */
+  argument: string;
+
+  /**
+   * The values the argument may have: a string, or an array of strings each of which must be one
+   * of these. A call without the argument, or with another kind of value, is refused.
+   */
+  values: string[];
+};
+
+/** What a client asks to grant a job on one connection. */
+export type JobGrantRequest = {
+  /** Which of the definition's services this connection stands for. */
+  server: string;
+
+  /** The workspace connection, which must be an MCP connection. */
+  connectionId: WorkpieceId;
+
+  /** What the job may do through it; at most the definition's `maxAccess` for the service. */
+  access: JobAccess;
+
+  /** When present, only these exact tools, as the connection's server spells them. */
+  tools?: string[];
+
+  /** Limits on the arguments of the calls. A write needs at least one. */
+  resources?: JobResourceRule[];
+};
+
+/** What a client asks for in `Overseer.proposeJob()`. */
+export type JobProposalRequest = {
+  /** The connections the job is granted. None means the job reaches no service. */
+  grants: JobGrantRequest[];
+
+  /**
+   * An earlier job to continue from. The new job gets a reference to its deliverables and nothing
+   * else: no grant, no approval.
+   */
+  handoffFrom?: string;
+};
+
+/** An MCP connection of the workspace that a job may be granted access to. */
+export type JobConnection = {
+  /** The connection's workpiece ID, which a grant names. */
+  connectionId: WorkpieceId;
+
+  /** The connection's title. */
+  title: string;
+};
+
+/** A grant as the server resolved it. */
+export type JobGrant = JobGrantRequest & {
+  /** The connection's title when the job was proposed. */
+  connectionTitle: string;
+};
+
+/** Whether one of a job's standard skills resolves in this workspace. */
+export type JobSkillStatus = {
+  /** The skill's name. */
+  id: string;
+
+  /** What the skill is for in this job. */
+  purpose: string;
+
+  /** Whether the workspace offers a skill command of this name. */
+  resolved: boolean;
+};
+
+/** What a job hands to the next one: where the deliverables are, never what they or the grants say. */
+export type JobArtifactRef = {
+  /** The job the deliverables came from. */
+  jobId: string;
+
+  /** That job's role. */
+  role: JobRoleId;
+
+  /** The chat holding that job's work. */
+  chatId: number;
+
+  /** What that job's definition says it hands over. */
+  deliverables: string[];
+};
+
+/**
+ * Where a job stands. A job is proposed, then approved by a person who read the proposal, and
+ * ends revoked or expired. Only an approved job has any authority.
+ */
+export type JobState = "proposed" | "approved" | "revoked" | "expired";
+
+/** A job as the server holds it: what a person is asked to approve, and what they approved. */
+export type JobProposal = {
+  /** The job's id. */
+  jobId: string;
+
+  /** The role it runs as. */
+  role: JobRoleId;
+
+  /** Where the job stands now. */
+  state: JobState;
+
+  /** The definition the job was proposed under. */
+  definition: JobDefinition;
+
+  /** The connections granted, as resolved. */
+  grants: JobGrant[];
+
+  /** Whether each standard skill resolves. */
+  skills: JobSkillStatus[];
+
+  /** The earlier job's deliverables this one continues from, if any. */
+  handoff?: JobArtifactRef;
+
+  /** Why the job cannot be approved yet. Empty when it can. */
+  blockers: string[];
+
+  /** Fingerprint of everything above that approval covers. `approveJob()` must name it. */
+  digest: string;
+
+  /** When it was approved. */
+  approvedAt?: Date;
+
+  /** When the approval lapses. */
+  expiresAt?: Date;
+
+  /** The chat the job runs in, once started. */
+  chatId?: number;
+};
 
 // TODO: Extend AiToolCall for code-mode tool calls.
 // - Includes inline audit logs from the action.
